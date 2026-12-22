@@ -180,6 +180,7 @@ def chat_versions(trace: dict) -> dict:
     return {
         'index_version': _text(search.get('index_version')),
         'model': chat_model(trace),
+        'bot_version': _text(trace.get('bot_version')),
         'rerank_provider': _text(search.get('rerank_provider')),
         'rerank_model': _text(search.get('rerank_model')),
         'embedding_model': _text(search.get('embedding_model')),

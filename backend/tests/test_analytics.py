@@ -42,6 +42,9 @@ def completed_event(
     metadata: dict | None = None,
     duration_ms: int | None = 1000,
     ttft_ms: int | None = 200,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    bot_version: str | None = None,
 ) -> dict:
     envelope = load_fixture('answer_completed')
     envelope.update(
@@ -52,6 +55,7 @@ def completed_event(
     )
     data = envelope['data']
     data.update(outcome=outcome, bot_id=bot_id, channel=channel, duration_ms=duration_ms, ttft_ms=ttft_ms)
+    data.update(input_tokens=input_tokens, output_tokens=output_tokens, bot_version=bot_version)
     source = data['sources'][0]
     source.update(cited=cited, collection=collection_scope[0] if collection_scope else None)
     if metadata is not None:
@@ -170,7 +174,61 @@ def test_empty_report_has_zero_counts_and_null_rates():
     report = summary_ok(reader())
     assert report['requests'] == 0 and report['completed'] == 0
     assert report['clarify_rate'] == {'value': None, 'n': 0}
+    assert report['tokens'] == {'input_tokens': None, 'output_tokens': None, 'n': 0}
+    assert report['token_usage_unknown'] == 0
     assert report['suppressed'] is False
+
+
+def test_token_totals_cover_completed_production_answers_with_known_usage(writer_token, no_suppression):
+    benchmark = completed_event(input_tokens=1000, output_tokens=1000)
+    benchmark.update(purpose='benchmark', run_id='run-1', query_id='q1')
+    flagged = new_uuid()
+    ingest(
+        writer_token,
+        completed_event(input_tokens=120, output_tokens=30),
+        completed_event(answer_id=flagged, input_tokens=500, output_tokens=500),
+        completed_event(input_tokens=80, output_tokens=0, outcome='clarify'),
+        completed_event(input_tokens=0, output_tokens=0, outcome='refused'),
+        completed_event(),
+        completed_event(input_tokens=40, output_tokens=None),
+        failed_event(),
+        benchmark,
+    )
+    with SessionLocal() as db:
+        mark_benchmark_answers(db, TENANT, INSTALLATION, [uuid.UUID(flagged)])
+        db.commit()
+    report = summary_ok(reader())
+    assert (report['requests'], report['completed'], report['failed']) == (6, 5, 1)
+    assert report['tokens'] == {'input_tokens': 200, 'output_tokens': 30, 'n': 3}
+    assert report['token_usage_unknown'] == 2
+
+
+def test_completed_answers_without_usage_give_null_totals(writer_token, no_suppression):
+    ingest(writer_token, completed_event(), completed_event(input_tokens=None, output_tokens=7))
+    report = summary_ok(reader())
+    assert report['tokens'] == {'input_tokens': None, 'output_tokens': None, 'n': 0}
+    assert report['token_usage_unknown'] == 2
+
+
+def test_token_totals_are_grouped_and_bucketed(writer_token, no_suppression):
+    ingest(
+        writer_token,
+        completed_event(bot_id='bot-a', input_tokens=10, output_tokens=1, occurred_at='2026-12-01T10:00:00Z'),
+        completed_event(bot_id='bot-a', input_tokens=20, output_tokens=2, occurred_at='2026-12-02T10:00:00Z'),
+        completed_event(bot_id='bot-b', occurred_at='2026-12-02T11:00:00Z'),
+    )
+    groups = {group['value']: group for group in summary_ok(reader(), group_by='bot')['groups']}
+    assert groups['bot-a']['tokens'] == {'input_tokens': 30, 'output_tokens': 3, 'n': 2}
+    assert groups['bot-a']['token_usage_unknown'] == 0
+    assert groups['bot-b']['tokens'] == {'input_tokens': None, 'output_tokens': None, 'n': 0}
+    assert groups['bot-b']['token_usage_unknown'] == 1
+    buckets = summary_ok(reader(), granularity='day')['buckets']
+    assert [bucket['tokens'] for bucket in buckets] == [
+        {'input_tokens': 10, 'output_tokens': 1, 'n': 1},
+        {'input_tokens': 20, 'output_tokens': 2, 'n': 1},
+    ]
+    filtered = summary_ok(reader(), bot_id='bot-a')
+    assert filtered['tokens'] == {'input_tokens': 30, 'output_tokens': 3, 'n': 2}
 
 
 def test_benchmark_answers_and_duplicate_deliveries_do_not_change_numbers(writer_token, no_suppression):
@@ -351,6 +409,8 @@ def test_small_groups_are_suppressed(writer_token):
     assert bot_b['requests'] is None and bot_b['completed'] is None and bot_b['answered'] is None
     assert bot_b['clarify_rate'] == {'value': None, 'n': None, 'suppressed': True}
     assert bot_b['latency_ms'] == {'median': None, 'p95': None, 'n': None, 'suppressed': True}
+    assert bot_b['tokens'] == {'input_tokens': None, 'output_tokens': None, 'n': None, 'suppressed': True}
+    assert bot_b['token_usage_unknown'] is None
 
     small = summary_ok(reader(), bot_id='bot-b')
     assert small['suppressed'] is True and small['requests'] is None
@@ -386,6 +446,65 @@ def test_suppressed_bucket_cannot_be_derived_from_the_total(writer_token):
 
     window = summary_ok(reader(), **{'from': '2026-12-01T00:00:00Z', 'to': '2026-12-02T00:00:00Z'})
     assert window['suppressed'] is True and window['requests'] is None
+
+
+def test_token_totals_with_few_known_usages_are_suppressed(writer_token):
+    ingest(
+        writer_token,
+        *(completed_event(bot_id='big', input_tokens=10, output_tokens=5) for _ in range(6)),
+        *(completed_event(bot_id='big') for _ in range(2)),
+        *(completed_event(bot_id='small', input_tokens=7, output_tokens=3) for _ in range(2)),
+        *(completed_event(bot_id='small') for _ in range(4)),
+    )
+    report = summary_ok(reader(), group_by='bot')
+    assert report['requests'] == 14 and report['suppressed'] is False
+    assert report['tokens'] == {'input_tokens': 74, 'output_tokens': 36, 'n': 8}
+    assert report['token_usage_unknown'] == 6
+    groups = {group['value']: group for group in report['groups']}
+    assert groups['big']['suppressed'] is False and groups['small']['suppressed'] is False
+    assert groups['big']['tokens'] == {'input_tokens': None, 'output_tokens': None, 'n': None, 'suppressed': True}
+    assert groups['small']['tokens'] == {
+        'input_tokens': None, 'output_tokens': None, 'n': None, 'suppressed': True,
+    }
+    assert groups['small']['clarify_rate'] == {'value': 0.0, 'n': 6}
+
+    narrow = summary_ok(reader(), bot_id='small')
+    assert narrow['suppressed'] is False and narrow['completed'] == 6
+    assert narrow['tokens'] == {'input_tokens': None, 'output_tokens': None, 'n': None, 'suppressed': True}
+
+
+def test_token_totals_cannot_be_derived_by_subtracting_filtered_reports(writer_token):
+    hidden = {'input_tokens': None, 'output_tokens': None, 'n': None, 'suppressed': True}
+    ingest(
+        writer_token,
+        *(
+            completed_event(bot_id='bot-a', input_tokens=100, output_tokens=10, metadata={'tier': 'a'})
+            for _ in range(10)
+        ),
+        *(completed_event(bot_id='bot-b', metadata={'tier': 'b'}) for _ in range(5)),
+        completed_event(bot_id='bot-b', input_tokens=4321, output_tokens=432, metadata={'tier': 'b'}),
+    )
+    token = reader()
+    total = summary_ok(token)
+    assert total['tokens'] == {'input_tokens': 5321, 'output_tokens': 532, 'n': 11}
+
+    narrow = summary_ok(token, bot_id='bot-a', granularity='day', group_by='bot')
+    assert narrow['suppressed'] is False and narrow['requests'] == 10
+    assert narrow['tokens'] == hidden
+    assert narrow['clarify_rate'] == {'value': 0.0, 'n': 10}
+    assert [bucket['tokens'] for bucket in narrow['buckets']] == [hidden]
+    assert [group['tokens'] for group in narrow['groups']] == [hidden]
+    assert summary_ok(token, bot_id='bot-b')['tokens'] == hidden
+    assert summary_ok(token, metadata_key='tier', metadata_value='a')['tokens'] == hidden
+    assert summary_ok(token, metadata_key='tier', bot_id='bot-a')['tokens'] == hidden
+
+    ingest(
+        writer_token,
+        *(completed_event(bot_id='bot-b', input_tokens=1, output_tokens=1, metadata={'tier': 'b'}) for _ in range(4)),
+    )
+    widened = summary_ok(token, bot_id='bot-a', group_by='bot')
+    assert widened['tokens'] == {'input_tokens': 1000, 'output_tokens': 100, 'n': 10}
+    assert widened['groups'][0]['tokens'] == {'input_tokens': 1000, 'output_tokens': 100, 'n': 10}
 
 
 def test_small_siblings_that_together_reach_the_minimum_keep_the_rest_visible(writer_token):

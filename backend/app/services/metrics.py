@@ -23,6 +23,7 @@ COUNT_KEYS = (
     'answered',
     'citation_unknown',
     'feedback_unknown_rating',
+    'token_usage_unknown',
     'conflicts',
 )
 
@@ -43,6 +44,20 @@ def distribution(values: Sequence[int | None]) -> dict[str, Any]:
     return {'median': statistics.median(present), 'p95': nearest_rank(present, 0.95), 'n': len(present)}
 
 
+def has_known_usage(answer: Answer) -> bool:
+    return answer.status == 'completed' and answer.input_tokens is not None and answer.output_tokens is not None
+
+
+def token_totals(answers: Sequence[Answer]) -> dict[str, Any]:
+    if not answers:
+        return {'input_tokens': None, 'output_tokens': None, 'n': 0}
+    return {
+        'input_tokens': sum(answer.input_tokens for answer in answers),
+        'output_tokens': sum(answer.output_tokens for answer in answers),
+        'n': len(answers),
+    }
+
+
 def summarize(answers: Sequence[Answer]) -> dict[str, Any]:
     completed = [answer for answer in answers if answer.status == 'completed']
     answered = [answer for answer in completed if answer.outcome == 'answered']
@@ -50,6 +65,7 @@ def summarize(answers: Sequence[Answer]) -> dict[str, Any]:
     rated = [answer for answer in answers if answer.feedback_rating is not None]
     known = [answer for answer in rated if answer.feedback_rating in KNOWN_RATINGS]
     ratable = [answer for answer in completed if answer.channel in RATABLE_CHANNELS]
+    usage_known = [answer for answer in completed if has_known_usage(answer)]
     return {
         'requests': len(answers),
         'completed': len(completed),
@@ -69,6 +85,8 @@ def summarize(answers: Sequence[Answer]) -> dict[str, Any]:
         'feedback_coverage': rate(sum(1 for answer in ratable if answer.feedback_rating is not None), len(ratable)),
         'latency_ms': distribution([answer.duration_ms for answer in completed]),
         'ttft_ms': distribution([answer.ttft_ms for answer in completed]),
+        'tokens': token_totals(usage_known),
+        'token_usage_unknown': len(completed) - len(usage_known),
         'conflicts': sum(1 for answer in answers if answer.conflict),
     }
 
@@ -104,8 +122,16 @@ def apply_min_group_size(
     return result
 
 
-def report_block(answers: Sequence[Answer], min_group_size: int, *, hide_all: bool = False) -> dict[str, Any]:
-    return apply_min_group_size(summarize(answers), min_group_size, hide_all=True if hide_all else None)
+def report_block(
+    answers: Sequence[Answer],
+    min_group_size: int,
+    *,
+    hide_all: bool = False,
+    hidden_cells: set[str] = frozenset(),
+) -> dict[str, Any]:
+    return apply_min_group_size(
+        summarize(answers), min_group_size, hide_all=True if hide_all else None, hidden_cells=hidden_cells
+    )
 
 
 def complete_suppression(suppressed: list[bool], sizes: list[int], min_group_size: int) -> list[bool]:
@@ -120,7 +146,13 @@ def complete_suppression(suppressed: list[bool], sizes: list[int], min_group_siz
         result[min(candidates, key=lambda index: sizes[index])] = True
 
 
-def sibling_blocks(summaries: Sequence[dict[str, Any]], min_group_size: int, *, hide_all: bool = False) -> list[dict]:
+def sibling_blocks(
+    summaries: Sequence[dict[str, Any]],
+    min_group_size: int,
+    *,
+    hide_all: bool = False,
+    hidden_cells: set[str] = frozenset(),
+) -> list[dict]:
     if hide_all:
         return [apply_min_group_size(block, min_group_size, hide_all=True) for block in summaries]
     hidden = complete_suppression(
@@ -128,15 +160,15 @@ def sibling_blocks(summaries: Sequence[dict[str, Any]], min_group_size: int, *, 
         [block['requests'] for block in summaries],
         min_group_size,
     )
-    hidden_cells: list[set[str]] = [set() for _ in summaries]
+    block_hidden_cells: list[set[str]] = [set(hidden_cells) for _ in summaries]
     for key in _cell_keys(summaries[0]) if summaries else []:
         sizes = [block[key]['n'] for block in summaries]
         primary = [hidden[index] or _is_small(size, min_group_size) for index, size in enumerate(sizes)]
         for index, cell_hidden in enumerate(complete_suppression(primary, sizes, min_group_size)):
             if cell_hidden:
-                hidden_cells[index].add(key)
+                block_hidden_cells[index].add(key)
     return [
-        apply_min_group_size(block, min_group_size, hide_all=hidden[index], hidden_cells=hidden_cells[index])
+        apply_min_group_size(block, min_group_size, hide_all=hidden[index], hidden_cells=block_hidden_cells[index])
         for index, block in enumerate(summaries)
     ]
 
@@ -165,13 +197,20 @@ def bucket_end(start: datetime, granularity: str) -> datetime:
 
 
 def bucketed_report(
-    answers: Sequence[Answer], granularity: str, min_group_size: int, *, hide_all: bool = False
+    answers: Sequence[Answer],
+    granularity: str,
+    min_group_size: int,
+    *,
+    hide_all: bool = False,
+    hidden_cells: set[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     buckets: dict[datetime, list[Answer]] = defaultdict(list)
     for answer in answers:
         buckets[bucket_start(answer.occurred_at, granularity)].append(answer)
     starts = sorted(buckets)
-    blocks = sibling_blocks([summarize(buckets[start]) for start in starts], min_group_size, hide_all=hide_all)
+    blocks = sibling_blocks(
+        [summarize(buckets[start]) for start in starts], min_group_size, hide_all=hide_all, hidden_cells=hidden_cells
+    )
     return [
         {
             'period_start': utc_iso(start),
@@ -193,12 +232,20 @@ def group_values(answer: Answer, group_by: str, metadata_key: str | None) -> set
 
 
 def grouped_report(
-    answers: Sequence[Answer], group_by: str, metadata_key: str | None, min_group_size: int, *, hide_all: bool = False
+    answers: Sequence[Answer],
+    group_by: str,
+    metadata_key: str | None,
+    min_group_size: int,
+    *,
+    hide_all: bool = False,
+    hidden_cells: set[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     groups: dict[str, list[Answer]] = defaultdict(list)
     for answer in answers:
         for value in group_values(answer, group_by, metadata_key):
             groups[value].append(answer)
     values = sorted(groups)
-    blocks = sibling_blocks([summarize(groups[value]) for value in values], min_group_size, hide_all=hide_all)
+    blocks = sibling_blocks(
+        [summarize(groups[value]) for value in values], min_group_size, hide_all=hide_all, hidden_cells=hidden_cells
+    )
     return [{'value': value, **block} for value, block in zip(values, blocks)]

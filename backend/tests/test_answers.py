@@ -206,11 +206,26 @@ def test_detail_shows_sources_feedback_and_checks(writer_token):
     assert detail['content'] is None
 
 
+def test_detail_shows_bot_version_and_token_usage(writer_token):
+    answer_id, unknown_id = new_uuid(), new_uuid()
+    ingest(
+        writer_token,
+        completed_event(answer_id=answer_id, input_tokens=812, output_tokens=95, bot_version='cfg-0123456789abcdef'),
+        completed_event(answer_id=unknown_id),
+    )
+    detail = get(reader(), f'/v1/answers/{answer_id}').json()
+    assert detail['bot_version'] == 'cfg-0123456789abcdef'
+    assert (detail['input_tokens'], detail['output_tokens']) == (812, 95)
+    unknown = get(reader(), f'/v1/answers/{unknown_id}').json()
+    assert (unknown['bot_version'], unknown['input_tokens'], unknown['output_tokens']) == (None, None, None)
+
+
 def test_detail_of_failed_answer(writer_token):
     answer_id = new_uuid()
     ingest(writer_token, failed_event(answer_id=answer_id))
     detail = get(reader(), f'/v1/answers/{answer_id}').json()
     assert (detail['status'], detail['error_code'], detail['stage']) == ('failed', 'timeout', 'generation')
+    assert (detail['bot_version'], detail['input_tokens'], detail['output_tokens']) == (None, None, None)
     assert detail['sources'] == [] and detail['checks'] == [] and detail['check_status'] is None
 
 

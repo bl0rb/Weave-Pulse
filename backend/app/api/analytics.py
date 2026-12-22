@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.events import error_response
@@ -22,7 +22,13 @@ from app.services.access import (
     validate_filters,
     visible_answer_clauses,
 )
-from app.services.metrics import COMPLETENESS_UNKNOWN, bucketed_report, grouped_report, report_block
+from app.services.metrics import (
+    COMPLETENESS_UNKNOWN,
+    bucketed_report,
+    grouped_report,
+    has_known_usage,
+    report_block,
+)
 
 router = APIRouter()
 
@@ -57,10 +63,21 @@ def _report_answers(db: Session, principal: Principal, installation_id: str, fil
     ]
 
 
-def _report_count(db: Session, principal: Principal, installation_id: str, filters: AnswerFilters) -> int:
+def _report_counts(
+    db: Session, principal: Principal, installation_id: str, filters: AnswerFilters
+) -> tuple[int, int]:
     if filters.metadata_key is not None:
-        return len(_report_answers(db, principal, installation_id, filters))
-    return db.scalar(select(func.count(Answer.id)).where(*_report_clauses(principal, installation_id, filters)))
+        answers = _report_answers(db, principal, installation_id, filters)
+        return len(answers), sum(1 for answer in answers if has_known_usage(answer))
+    known_usage = and_(
+        Answer.status == 'completed', Answer.input_tokens.is_not(None), Answer.output_tokens.is_not(None)
+    )
+    requests, usage_known = db.execute(
+        select(func.count(Answer.id), func.count(Answer.id).filter(known_usage)).where(
+            *_report_clauses(principal, installation_id, filters)
+        )
+    ).one()
+    return requests, usage_known
 
 
 def relaxed_filters(filters: AnswerFilters) -> list[AnswerFilters]:
@@ -78,14 +95,24 @@ def relaxed_filters(filters: AnswerFilters) -> list[AnswerFilters]:
     ]
 
 
-def small_complement(
-    db: Session, principal: Principal, installation_id: str, filters: AnswerFilters, matched: int, min_group_size: int
-) -> bool:
+def small_complements(
+    db: Session,
+    principal: Principal,
+    installation_id: str,
+    filters: AnswerFilters,
+    answers: list[Answer],
+    min_group_size: int,
+) -> tuple[bool, set[str]]:
+    matched = len(answers)
+    matched_usage_known = sum(1 for answer in answers if has_known_usage(answer))
+    hidden_cells: set[str] = set()
     for relaxed in relaxed_filters(filters):
-        complement = _report_count(db, principal, installation_id, relaxed) - matched
-        if 0 < complement < min_group_size:
-            return True
-    return False
+        requests, usage_known = _report_counts(db, principal, installation_id, relaxed)
+        if 0 < requests - matched < min_group_size:
+            return True, set()
+        if 0 < usage_known - matched_usage_known < min_group_size:
+            hidden_cells.add('tokens')
+    return False, hidden_cells
 
 
 def _unassigned_feedback(
@@ -128,7 +155,7 @@ def analytics_summary(
     as_of = datetime.now(timezone.utc)
     answers = _report_answers(db, principal, installation_id, filters)
     min_group_size = settings.min_group_size
-    hide_all = small_complement(db, principal, installation_id, filters, len(answers), min_group_size)
+    hide_all, hidden_cells = small_complements(db, principal, installation_id, filters, answers, min_group_size)
     return {
         'tenant_id': principal.tenant_id,
         'installation_id': installation_id,
@@ -143,12 +170,18 @@ def analytics_summary(
         'as_of': utc_iso(as_of),
         'completeness': COMPLETENESS_UNKNOWN,
         'min_group_size': min_group_size,
-        **report_block(answers, min_group_size, hide_all=hide_all),
+        **report_block(answers, min_group_size, hide_all=hide_all, hidden_cells=hidden_cells),
         'granularity': granularity,
-        'buckets': bucketed_report(answers, granularity, min_group_size, hide_all=hide_all) if granularity else None,
+        'buckets': (
+            bucketed_report(answers, granularity, min_group_size, hide_all=hide_all, hidden_cells=hidden_cells)
+            if granularity
+            else None
+        ),
         'group_by': group_by,
         'groups': (
-            grouped_report(answers, group_by, filters.metadata_key, min_group_size, hide_all=hide_all)
+            grouped_report(
+                answers, group_by, filters.metadata_key, min_group_size, hide_all=hide_all, hidden_cells=hidden_cells
+            )
             if group_by
             else None
         ),

@@ -49,6 +49,8 @@ class FakeWeave:
         self.purpose: str | None = 'benchmark'
         self.unmarked_questions: set[str] = set()
         self.chat_failures: list[httpx.Response] = []
+        self.bot_version: str | None = 'cfg-00000000000000a1'
+        self.bot_versions: dict[str, str | None] = {}
 
     def set_case(self, question: str, lineages: list, *, outcome: str | None = 'answered') -> None:
         self.chat_context[question] = lineages
@@ -106,6 +108,8 @@ class FakeWeave:
         trace = {
             'intent': 'question', 'router_mode': 'rules', 'model': 'local/model-a',
             'outcome': self.outcomes.get(question),
+            'bot_version': self.bot_versions.get(question, self.bot_version),
+            'usage': {'input_tokens': 120, 'output_tokens': 40},
             'retrieval': {'candidates': len(hits), 'used': len(hits) - 1, 'hits': hits,
                           'search': {'index_version': 'idx-7', 'rerank_model': 'reranker-a'}},
         }
@@ -235,12 +239,15 @@ def test_run_measures_search_and_chat_per_case(weave, token):
     assert first['versions']['index_version'] == 'idx-7'
     assert first['versions']['search_index_version'] == 'idx-7'
     assert first['versions']['model'] == 'local/model-a'
+    assert first['versions']['bot_version'] == 'cfg-00000000000000a1'
     assert uuid.UUID(first['answer_id'])
 
     assert run['metrics']['coverage'] == 1.0
     assert run['metrics']['chat']['mrr'] == {'value': 1.0, 'n': 2}
     assert run['metrics']['outcome_accuracy'] == {'value': 1.0, 'n': 2}
     assert run['versions']['index_version'] == ['idx-7']
+    assert run['versions']['bot_version'] == ['cfg-00000000000000a1']
+    assert run['versions']['model'] == ['local/model-a']
     assert run['config']['k_values'] == [1, 3]
 
 
@@ -310,6 +317,68 @@ def test_changed_source_for_one_question_is_a_regression_although_aggregate_is_e
     assert groups[('topic', 'lieferung')]['regressed'] == 1
     assert groups[('topic', 'versand')]['regressed'] == 0
     assert groups[('topic', 'lieferung')]['metrics']['chat']['mrr']['delta'] == -0.5
+
+
+def test_identical_rerun_reports_no_bot_version_change(weave, token):
+    create_golden_set(token)
+    baseline = completed_run(token)
+    candidate = completed_run(token, baseline_id=baseline['run_id'])
+    comparison = candidate['comparison']
+    assert comparison['version_changes'] == {'bot_version': {'changed': 0, 'unchanged': 2, 'unknown': 0}}
+    assert all(case['version_changes']['bot_version']['changed'] is False for case in comparison['cases'])
+
+
+def test_changed_bot_version_is_marked_but_not_a_regression(weave, token):
+    create_golden_set(token)
+    baseline = completed_run(token)
+    weave.bot_versions['Frage eins'] = 'cfg-00000000000000b2'
+    candidate = completed_run(token, baseline_id=baseline['run_id'])
+
+    assert candidate['result'] == 'pass'
+    assert candidate['versions']['bot_version'] == ['cfg-00000000000000a1', 'cfg-00000000000000b2']
+    comparison = client.get(
+        f'/v1/eval/runs/{candidate["run_id"]}/compare', params={'baseline_id': baseline['run_id']},
+        headers=_headers(token),
+    ).json()
+    assert comparison == candidate['comparison']
+    assert comparison['summary'] == {'regressed': 0, 'incomplete': 0, 'improved': 0, 'unchanged': 2}
+    assert comparison['version_changes'] == {'bot_version': {'changed': 1, 'unchanged': 1, 'unknown': 0}}
+    cases = {case['query_id']: case for case in comparison['cases']}
+    assert cases['q1']['status'] == 'unchanged'
+    assert cases['q1']['version_changes'] == {
+        'bot_version': {'baseline': 'cfg-00000000000000a1', 'candidate': 'cfg-00000000000000b2', 'changed': True}
+    }
+    assert cases['q2']['version_changes']['bot_version']['changed'] is False
+
+
+def test_missing_bot_version_is_an_unknown_version_change(weave, token):
+    create_golden_set(token)
+    weave.bot_version = None
+    baseline = completed_run(token)
+    assert 'bot_version' not in baseline['versions']
+    assert baseline['results'][0]['versions']['bot_version'] is None
+    weave.bot_version = 'cfg-00000000000000a1'
+    weave.bot_versions['Frage zwei'] = ''
+    candidate = completed_run(token, baseline_id=baseline['run_id'])
+    assert candidate['result'] == 'pass'
+    assert candidate['versions']['bot_version'] == ['cfg-00000000000000a1']
+    assert candidate['comparison']['version_changes'] == {
+        'bot_version': {'changed': 0, 'unchanged': 0, 'unknown': 2}
+    }
+    cases = {case['query_id']: case for case in candidate['comparison']['cases']}
+    assert cases['q1']['version_changes']['bot_version'] == {
+        'baseline': None, 'candidate': 'cfg-00000000000000a1', 'changed': None,
+    }
+
+
+def test_bot_version_change_does_not_hide_a_regression(weave, token):
+    create_golden_set(token)
+    baseline = completed_run(token)
+    weave.outcomes['Frage zwei'] = 'clarify'
+    weave.bot_version = 'cfg-00000000000000b2'
+    candidate = completed_run(token, baseline_id=baseline['run_id'])
+    assert candidate['result'] == 'regression'
+    assert candidate['comparison']['version_changes']['bot_version']['changed'] == 2
 
 
 def test_outcome_change_is_a_regression(weave, token):

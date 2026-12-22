@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from app.services.eval_metrics import SCORE_EPSILON, score_keys
 
 MEASUREMENTS = ('chat', 'search')
+TRACKED_VERSIONS = ('bot_version',)
 DEFAULT_MIN_COVERAGE = 0.8
 
 PASS = 'pass'
@@ -47,6 +48,30 @@ def _source_changes(before: dict, after: dict) -> dict | None:
         'baseline': before_ids,
         'candidate': after_ids,
     }
+
+
+def _version_changes(baseline, candidate) -> dict:
+    changes = {}
+    for key in TRACKED_VERSIONS:
+        before, after = (baseline.versions or {}).get(key), (candidate.versions or {}).get(key)
+        changes[key] = {
+            'baseline': before,
+            'candidate': after,
+            'changed': None if before is None or after is None else before != after,
+        }
+    return changes
+
+
+def _version_change_counts(cases: Sequence[dict]) -> dict:
+    counts = {}
+    for key in TRACKED_VERSIONS:
+        states = [entry['version_changes'][key]['changed'] for entry in cases]
+        counts[key] = {
+            'changed': sum(1 for state in states if state is True),
+            'unchanged': sum(1 for state in states if state is False),
+            'unknown': sum(1 for state in states if state is None),
+        }
+    return counts
 
 
 def compare_case(case, baseline, candidate, k_values: Sequence[int]) -> dict:
@@ -118,6 +143,7 @@ def compare_case(case, baseline, candidate, k_values: Sequence[int]) -> dict:
         'missing': missing,
         'not_compared': not_compared,
         'sources_changed': sources_changed,
+        'version_changes': _version_changes(baseline, candidate),
     }
 
 
@@ -222,6 +248,7 @@ def compare_runs(
         'result': result,
         'coverage': {'paired': len(pairs), 'cases': total, 'value': coverage, 'min_coverage': min_coverage},
         'summary': counts,
+        'version_changes': _version_change_counts(cases),
         'excluded_cases': excluded,
         'metrics': _metric_deltas(pairs, k_values),
         'groups': group_entries,

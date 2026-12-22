@@ -36,7 +36,8 @@ pytestmark = pytest.mark.postgres
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 TABLES = {
-    'api_tokens', 'event_inbox', 'processing_jobs', 'answers', 'answer_collections', 'answer_sources',
+    'api_tokens', 'event_inbox', 'processing_jobs', 'answers', 'answer_collections', 'answer_metadata',
+    'answer_sources',
     'answer_content', 'feedback_history', 'answer_checks', 'golden_sets', 'golden_set_cases', 'eval_runs',
     'eval_results', 'eval_run_collections', 'eval_targets', 'erasure_markers',
 }

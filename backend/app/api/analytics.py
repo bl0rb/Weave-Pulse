@@ -1,27 +1,25 @@
-import uuid
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import JSON, ColumnElement, func, null, select
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Session
 
 from app.api.events import error_response
 from app.core.auth import Principal, require_scope
 from app.core.config import settings
 from app.core.db import get_db
-from app.models.models import Answer, AnswerSource, FeedbackHistory
+from app.models.models import Answer, AnswerMetadata, FeedbackHistory
 from app.services.access import (
     AnswerFilters,
     FilterRejected,
     answer_filter_clauses,
     answer_filter_params,
-    answer_metadata_values,
-    as_utc,
     effective_installation,
-    matches_metadata,
+    metadata_filter_clauses,
     utc_iso,
     validate_filters,
     visible_answer_clauses,
@@ -39,77 +37,90 @@ from app.services.disclosure import (
 from app.services.metrics import (
     COMPLETENESS_UNKNOWN,
     POPULATIONS,
+    SUMMARY_COLUMNS,
     bucket_end,
     bucket_start,
     bucketed_report,
+    count_where,
     grouped_report,
+    period_start,
+    period_start_column,
     report_block,
+    summarize,
 )
 
 router = APIRouter()
 
 UNASSIGNED_FEEDBACK_STATES = ('pending', 'orphaned')
-POPULATION_COLUMNS = (
-    Answer.id,
-    Answer.occurred_at,
-    Answer.bot_id,
-    Answer.collection_scope,
-    Answer.channel,
-    Answer.status,
-    Answer.outcome,
-    Answer.citation_known,
-    Answer.feedback_rating,
-    Answer.duration_ms,
-    Answer.ttft_ms,
-    Answer.input_tokens,
-    Answer.output_tokens,
-)
 
 
-def _report_clauses(principal: Principal, installation_id: str, filters: AnswerFilters) -> list:
+def _report_clauses(principal: Principal, installation_id: str, filters: AnswerFilters) -> list[ColumnElement[bool]]:
     return [
         *visible_answer_clauses(principal),
         *answer_filter_clauses(filters),
+        *metadata_filter_clauses(filters),
         Answer.installation_id == installation_id,
         Answer.purpose == 'production',
         Answer.is_benchmark.is_(False),
     ]
 
 
-def _report_answers(db: Session, principal: Principal, installation_id: str, filters: AnswerFilters) -> list[Answer]:
-    query = select(Answer).where(*_report_clauses(principal, installation_id, filters))
-    if filters.metadata_key is not None:
-        query = query.options(selectinload(Answer.sources))
-    answers = list(db.scalars(query.order_by(Answer.occurred_at, Answer.id)))
-    if filters.metadata_key is None:
-        return answers
-    return [
-        answer for answer in answers if matches_metadata(answer.sources, filters.metadata_key, filters.metadata_value)
-    ]
+def _start_snapshot(db: Session) -> None:
+    if db.get_bind().dialect.name == 'postgresql':
+        db.rollback()
+        db.connection(execution_options={'isolation_level': 'REPEATABLE READ'})
+
+
+def _json_values(db: Session, column: ColumnElement, *conditions: ColumnElement[bool]) -> ColumnElement:
+    postgresql = db.get_bind().dialect.name == 'postgresql'
+    values = func.jsonb_agg(column, type_=JSONB) if postgresql else func.json_group_array(column, type_=JSON)
+    return select(values).where(*conditions).correlate(Answer).scalar_subquery()
 
 
 def _population_disclosures(
     db: Session, principal: Principal, installation_id: str, metadata_key: str | None, min_group_size: int
 ) -> dict[str, PopulationDisclosure]:
-    base = _report_clauses(principal, installation_id, AnswerFilters())
-    sources: dict[uuid.UUID, list] = defaultdict(list)
+    metadata: ColumnElement = null()
     if metadata_key is not None:
-        query = select(AnswerSource.answer_ref, AnswerSource.source_metadata).join(AnswerSource.answer).where(*base)
-        for source in db.execute(query):
-            sources[source.answer_ref].append(source)
-    rows: dict[str, Counter[PopulationRow]] = {name: Counter() for name in POPULATIONS}
-    for answer in db.execute(select(*POPULATION_COLUMNS).where(*base)):
-        has_key = matches_metadata(sources[answer.id], metadata_key, None) if metadata_key is not None else False
-        row = PopulationRow(
-            day=as_utc(answer.occurred_at).date(),
-            bot=answer.bot_id,
-            collections=frozenset(answer.collection_scope),
-            metadata=frozenset(answer_metadata_values(sources[answer.id], metadata_key)) if has_key else None,
+        metadata = _json_values(
+            db, AnswerMetadata.value, AnswerMetadata.answer_ref == Answer.id, AnswerMetadata.key == metadata_key
         )
-        for name, member in POPULATIONS.items():
-            if member(answer):
-                rows[name][row] += 1
-    return {name: PopulationDisclosure(counts, metadata_key, min_group_size) for name, counts in rows.items()}
+    members = (
+        select(
+            period_start_column(db, 'day').label('day'),
+            Answer.bot_id,
+            Answer.collection_scope,
+            metadata.label('metadata_values'),
+            *SUMMARY_COLUMNS,
+        )
+        .where(*_report_clauses(principal, installation_id, AnswerFilters()))
+        .subquery()
+    )
+    region = (members.c.day, members.c.bot_id, members.c.collection_scope, members.c.metadata_values)
+    counts = (count_where(matches(members.c)).label(name) for name, matches in POPULATIONS.items())
+    rows: dict[str, Counter[PopulationRow]] = {name: Counter() for name in POPULATIONS}
+    for entry in db.execute(select(*region, *counts).group_by(*region)):
+        row = PopulationRow(
+            day=period_start(entry.day).date(),
+            bot=entry.bot_id,
+            collections=frozenset(entry.collection_scope),
+            metadata=(
+                frozenset(value for value in entry.metadata_values if value is not None)
+                if entry.metadata_values
+                else None
+            ),
+        )
+        for name, population in rows.items():
+            count = getattr(entry, name)
+            if count:
+                population[row] += count
+    disclosures: dict[str, PopulationDisclosure] = {}
+    for name, population in rows.items():
+        same = next((known for known in disclosures if rows[known] == population), None)
+        disclosures[name] = (
+            PopulationDisclosure(population, metadata_key, min_group_size) if same is None else disclosures[same]
+        )
+    return disclosures
 
 
 def _conditions(
@@ -175,7 +186,8 @@ def analytics_summary(
 
     as_of = datetime.now(timezone.utc)
     filters = _whole_days(filters)
-    answers = _report_answers(db, principal, installation_id, filters)
+    _start_snapshot(db)
+    clauses = _report_clauses(principal, installation_id, filters)
     min_group_size = settings.min_group_size
     disclosures = _population_disclosures(db, principal, installation_id, filters.metadata_key, min_group_size)
     conditions = _conditions(filters)
@@ -208,13 +220,16 @@ def analytics_summary(
         'as_of': utc_iso(as_of),
         'completeness': COMPLETENESS_UNKNOWN,
         'min_group_size': min_group_size,
-        **report_block(answers, hidden_populations(conditions), min_group_size),
+        **report_block(summarize(db, clauses)[None], hidden_populations(conditions), min_group_size),
         'granularity': granularity,
-        'buckets': bucketed_report(answers, granularity, min_group_size, hidden_in_bucket) if granularity else None,
+        'buckets': (
+            bucketed_report(db, clauses, granularity, min_group_size, hidden_in_bucket) if granularity else None
+        ),
         'group_by': group_by,
         'groups': (
             grouped_report(
-                answers,
+                db,
+                clauses,
                 group_by,
                 filters.metadata_key,
                 min_group_size,

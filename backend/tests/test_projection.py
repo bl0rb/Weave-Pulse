@@ -11,6 +11,7 @@ from app.core.db import SessionLocal
 from app.models.models import (
     Answer,
     AnswerContent,
+    AnswerMetadata,
     AnswerSource,
     ErasureMarker,
     EvalResult,
@@ -250,7 +251,7 @@ def test_erasure_all_after_delivery_removes_everything(writer_token):
     _send(writer_token, load_fixture('erasure_requested'))
     drain_jobs()
     with SessionLocal() as db:
-        for model in (Answer, AnswerSource, AnswerContent, FeedbackHistory):
+        for model in (Answer, AnswerMetadata, AnswerSource, AnswerContent, FeedbackHistory):
             assert db.scalar(select(func.count()).select_from(model)) == 0
         marker = db.scalar(select(ErasureMarker))
         assert marker.applied_at is not None

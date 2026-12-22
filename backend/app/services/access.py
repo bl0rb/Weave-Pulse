@@ -8,9 +8,18 @@ from fastapi import Query
 from sqlalchemy import ColumnElement, exists, false
 
 from app.core.auth import Principal
-from app.models.models import OPAQUE_ID_LENGTH, Answer, AnswerCollection, AnswerSource, EvalRun, EvalRunCollection
+from app.models.models import (
+    METADATA_KEY_LENGTH,
+    OPAQUE_ID_LENGTH,
+    Answer,
+    AnswerCollection,
+    AnswerMetadata,
+    AnswerSource,
+    EvalRun,
+    EvalRunCollection,
+)
 
-METADATA_FILTER_LENGTH = 500
+METADATA_FILTER_LENGTH = METADATA_KEY_LENGTH
 
 
 class FilterRejected(Exception):
@@ -65,6 +74,9 @@ def answer_filter_params(
 def validate_filters(principal: Principal, filters: AnswerFilters) -> None:
     if filters.installation_id is not None and not principal.can_read_installation(filters.installation_id):
         raise FilterRejected(403, 'installation_forbidden', 'Credential does not cover this installation')
+    texts = (filters.bot_id, filters.collection, filters.metadata_key, filters.metadata_value)
+    if any('\x00' in text for text in texts if text is not None):
+        raise FilterRejected(422, 'invalid_filter', 'Filters must not contain NUL characters')
     if filters.from_ is not None and filters.to is not None and filters.from_ >= filters.to:
         raise FilterRejected(422, 'invalid_range', '`from` must be earlier than `to`')
     if filters.metadata_value is not None and filters.metadata_key is None:
@@ -121,6 +133,15 @@ def answer_filter_clauses(filters: AnswerFilters) -> list[ColumnElement[bool]]:
     return clauses
 
 
+def metadata_filter_clauses(filters: AnswerFilters) -> list[ColumnElement[bool]]:
+    if filters.metadata_key is None:
+        return []
+    entry = exists().where(AnswerMetadata.answer_ref == Answer.id, AnswerMetadata.key == filters.metadata_key)
+    if filters.metadata_value is not None:
+        entry = entry.where(AnswerMetadata.value == filters.metadata_value)
+    return [entry]
+
+
 def metadata_text_values(value: Any) -> list[str]:
     if isinstance(value, list):
         return [item if isinstance(item, str) else json.dumps(item) for item in value]
@@ -129,13 +150,13 @@ def metadata_text_values(value: Any) -> list[str]:
     return [json.dumps(value)]
 
 
-def answer_metadata_values(sources: Iterable[AnswerSource], key: str) -> set[str]:
-    values: set[str] = set()
-    for source in sources:
-        metadata = source.source_metadata or {}
-        if key in metadata:
-            values.update(metadata_text_values(metadata[key]))
-    return values
+def answer_metadata_entries(sources: Iterable[dict[str, Any]]) -> list[tuple[str, str | None]]:
+    values: dict[str, set[str]] = {}
+    for metadata in sources:
+        for key, value in metadata.items():
+            if len(key) <= METADATA_KEY_LENGTH:
+                values.setdefault(key, set()).update(metadata_text_values(value))
+    return [(key, value) for key in sorted(values) for value in sorted(values[key]) or [None]]
 
 
 def matches_metadata(sources: Iterable[AnswerSource], key: str | None, value: str | None) -> bool:

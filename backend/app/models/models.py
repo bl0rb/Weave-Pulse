@@ -26,6 +26,7 @@ JSONType = JSON().with_variant(JSONB(), 'postgresql')
 IdType = BigInteger().with_variant(Integer(), 'sqlite')
 
 OPAQUE_ID_LENGTH = 200
+METADATA_KEY_LENGTH = 500
 
 
 def utcnow() -> datetime:
@@ -152,6 +153,9 @@ class Answer(Base):
     collections: Mapped[list['AnswerCollection']] = relationship(
         back_populates='answer', cascade='all, delete-orphan', passive_deletes=True
     )
+    metadata_entries: Mapped[list['AnswerMetadata']] = relationship(
+        back_populates='answer', cascade='all, delete-orphan', passive_deletes=True
+    )
 
 
 class AnswerCollection(Base):
@@ -164,6 +168,20 @@ class AnswerCollection(Base):
     collection: Mapped[str] = mapped_column(String(OPAQUE_ID_LENGTH), primary_key=True)
 
     answer: Mapped[Answer] = relationship(back_populates='collections')
+
+
+class AnswerMetadata(Base):
+    __tablename__ = 'answer_metadata'
+    __table_args__ = (Index('ix_answer_metadata_answer_key', 'answer_ref', 'key'),)
+
+    id: Mapped[int] = mapped_column(IdType, primary_key=True, autoincrement=True)
+    answer_ref: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey('answers.id', ondelete='CASCADE'), nullable=False
+    )
+    key: Mapped[str] = mapped_column(String(METADATA_KEY_LENGTH), nullable=False)
+    value: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    answer: Mapped[Answer] = relationship(back_populates='metadata_entries')
 
 
 class AnswerSource(Base):

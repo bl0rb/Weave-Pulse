@@ -14,6 +14,7 @@ from app.models.models import (
     AnswerCheck,
     AnswerCollection,
     AnswerContent,
+    AnswerMetadata,
     AnswerSource,
     ErasureMarker,
     EvalResult,
@@ -21,6 +22,7 @@ from app.models.models import (
     EventInbox,
     FeedbackHistory,
 )
+from app.services.access import answer_metadata_entries
 from app.services.event_validation import ERASURE_EVENT, FEEDBACK_EVENTS, TERMINAL_EVENTS
 from app.services.ingest import erasure_scopes
 
@@ -202,6 +204,10 @@ def _project_terminal(
         )
         for position, source in enumerate(sources)
     ]
+    answer.metadata_entries = [
+        AnswerMetadata(key=key, value=value)
+        for key, value in answer_metadata_entries(source.get('metadata') or {} for source in sources)
+    ]
     db.add(answer)
     db.flush()
 
@@ -276,6 +282,7 @@ def apply_erasure(
         answer_refs = select(Answer.id).where(*_answer_key(Answer, tenant_id, installation_id, answer_id))
         db.execute(delete(AnswerSource).where(AnswerSource.answer_ref.in_(answer_refs)))
         db.execute(delete(AnswerCollection).where(AnswerCollection.answer_ref.in_(answer_refs)))
+        db.execute(delete(AnswerMetadata).where(AnswerMetadata.answer_ref.in_(answer_refs)))
         db.execute(delete(Answer).where(*_answer_key(Answer, tenant_id, installation_id, answer_id)))
         db.execute(delete(FeedbackHistory).where(*_answer_key(FeedbackHistory, tenant_id, installation_id, answer_id)))
         db.execute(delete(AnswerCheck).where(*_answer_key(AnswerCheck, tenant_id, installation_id, answer_id)))

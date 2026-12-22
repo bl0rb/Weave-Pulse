@@ -3,7 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.config import settings
 from app.core.db import SessionLocal
@@ -14,7 +14,6 @@ from app.services.metrics import (
     POPULATIONS,
     bucket_end,
     bucket_start,
-    distribution,
 )
 from app.services.projection import mark_benchmark_answers, orphan_pending_feedback
 from tests.conftest import (
@@ -699,9 +698,11 @@ def test_population_definitions_match_the_reported_denominators(writer_token, no
     ]
     ingest(writer_token, *events)
     with SessionLocal() as db:
-        answers = list(db.scalars(select(Answer).where(Answer.tenant_id == TENANT)))
+        members = {
+            name: db.scalar(select(func.count()).select_from(Answer).where(member(Answer)))
+            for name, member in POPULATIONS.items()
+        }
     reported = summary_ok(reader())
-    members = {name: sum(map(member, answers)) for name, member in POPULATIONS.items()}
     assert members == {'requests': reported['requests']} | {
         population: reported[cell]['n'] for cell, population in CELL_POPULATIONS.items()
     }
@@ -785,8 +786,49 @@ def test_bucket_boundaries():
     assert bucket_start(datetime(2026, 12, 1, 5), 'day') == datetime(2026, 12, 1, tzinfo=timezone.utc)
 
 
-def test_distribution_uses_median_and_nearest_rank_p95():
-    assert distribution([None, 5]) == {'median': 5, 'p95': 5, 'n': 1}
-    values = list(range(1, 21))
-    assert distribution(values) == {'median': 10.5, 'p95': 19, 'n': 20}
-    assert distribution([]) == {'median': None, 'p95': None, 'n': 0}
+@pytest.mark.parametrize(
+    'durations, expected',
+    [
+        ([None, 5], {'median': 5, 'p95': 5, 'n': 1}),
+        ([7, 7, 9, 30], {'median': 8, 'p95': 30, 'n': 4}),
+        (range(1, 21), {'median': 10.5, 'p95': 19, 'n': 20}),
+        ([None], {'median': None, 'p95': None, 'n': 0}),
+    ],
+)
+def test_latency_uses_median_and_nearest_rank_p95(writer_token, monkeypatch, durations, expected):
+    monkeypatch.setattr(settings, 'min_group_size', 1)
+    ingest(writer_token, *(completed_event(duration_ms=duration) for duration in durations))
+    assert summary_ok(reader())['latency_ms'] == expected
+
+
+def test_metadata_values_of_every_type_are_filtered_and_grouped(writer_token, monkeypatch):
+    monkeypatch.setattr(settings, 'min_group_size', 1)
+    several_sources = completed_event(metadata={'tier': ['b', 'a', 'b']})
+    several_sources['data']['sources'].append({**several_sources['data']['sources'][0], 'metadata': {'tier': 'a'}})
+    ingest(
+        writer_token,
+        several_sources,
+        completed_event(metadata={'tier': 'a'}),
+        completed_event(metadata={'tier': 2}),
+        completed_event(metadata={'tier': 1.5}),
+        completed_event(metadata={'tier': True}),
+        completed_event(metadata={'tier': ''}),
+        completed_event(metadata={'tier': []}),
+        completed_event(metadata={'other': 'a'}),
+        failed_event(),
+    )
+    report = summary_ok(reader(), metadata_key='tier', group_by='metadata')
+    assert report['requests'] == 7
+    groups = {group['value']: group['requests'] for group in report['groups']}
+    assert groups == {'': 1, '1.5': 1, '2': 1, 'a': 2, 'b': 1, 'true': 1}
+    for value, count in groups.items():
+        assert summary_ok(reader(), metadata_key='tier', metadata_value=value)['requests'] == count
+    assert summary_ok(reader(), metadata_key='tier', metadata_value='A')['requests'] == 0
+    assert summary_ok(reader(), metadata_key='missing', group_by='metadata')['groups'] == []
+
+
+@pytest.mark.parametrize('name', ['bot_id', 'collection', 'metadata_key', 'metadata_value'])
+def test_nul_characters_in_filters_are_rejected(name):
+    params = {'metadata_key': 'tier', name: 'a\x00b'}
+    response = summary(reader(), **params)
+    assert (response.status_code, response.json()['code']) == (422, 'invalid_filter')

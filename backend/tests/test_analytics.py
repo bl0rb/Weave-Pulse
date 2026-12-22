@@ -1,11 +1,21 @@
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
+from sqlalchemy import select
+
 from app.core.config import settings
 from app.core.db import SessionLocal
-from app.services.metrics import bucket_end, bucket_start, complete_suppression, distribution
+from app.models.models import Answer
+from app.services.disclosure import PopulationDisclosure, PopulationRow
+from app.services.metrics import (
+    CELL_POPULATIONS,
+    POPULATIONS,
+    bucket_end,
+    bucket_start,
+    distribution,
+)
 from app.services.projection import mark_benchmark_answers, orphan_pending_feedback
 from tests.conftest import (
     INSTALLATION,
@@ -507,6 +517,196 @@ def test_token_totals_cannot_be_derived_by_subtracting_filtered_reports(writer_t
     assert widened['groups'][0]['tokens'] == {'input_tokens': 1000, 'output_tokens': 100, 'n': 10}
 
 
+def bot_failed(bot_id: str) -> dict:
+    envelope = failed_event()
+    envelope['data']['bot_id'] = bot_id
+    return envelope
+
+
+def rated(event: dict, rating: str) -> list[dict]:
+    return [event, feedback_event(event['answer_id'], rating=rating, occurred_at='2026-12-01T12:00:00Z')]
+
+
+def derive_rate(total: dict, narrow: dict) -> int:
+    return round(total['value'] * total['n'] - narrow['value'] * narrow['n'])
+
+
+def derive_p95(total: dict, narrow: dict) -> int | None:
+    return total['p95'] if total['p95'] > narrow['p95'] else None
+
+
+def derive_tokens(total: dict, narrow: dict) -> int:
+    return total['input_tokens'] - narrow['input_tokens']
+
+
+def is_hidden(cell: dict) -> bool:
+    return cell['suppressed'] is True and all(value is None for key, value in cell.items() if key != 'suppressed')
+
+
+DIFFERENCING_CELLS = {
+    'clarify_rate': (
+        lambda: [completed_event(bot_id='bot-b', outcome='clarify')], lambda: [bot_failed('bot-b')], derive_rate, 1,
+    ),
+    'no_context_rate': (
+        lambda: [completed_event(bot_id='bot-b', outcome='no_context')], lambda: [bot_failed('bot-b')], derive_rate, 1,
+    ),
+    'citation_rate': (
+        lambda: [completed_event(bot_id='bot-b', cited=False)],
+        lambda: [completed_event(bot_id='bot-b', outcome='clarify')],
+        derive_rate,
+        0,
+    ),
+    'positive_feedback_rate': (
+        lambda: rated(completed_event(bot_id='bot-b'), 'wrong'),
+        lambda: [completed_event(bot_id='bot-b')],
+        derive_rate,
+        0,
+    ),
+    'feedback_coverage': (
+        lambda: [completed_event(bot_id='bot-b')],
+        lambda: [completed_event(bot_id='bot-b', channel='openai')],
+        derive_rate,
+        0,
+    ),
+    'latency_ms': (
+        lambda: [completed_event(bot_id='bot-b', duration_ms=98765)],
+        lambda: [completed_event(bot_id='bot-b', duration_ms=None)],
+        derive_p95,
+        98765,
+    ),
+    'ttft_ms': (
+        lambda: [completed_event(bot_id='bot-b', ttft_ms=777)],
+        lambda: [completed_event(bot_id='bot-b', ttft_ms=None)],
+        derive_p95,
+        777,
+    ),
+    'tokens': (
+        lambda: [completed_event(bot_id='bot-b', input_tokens=4321, output_tokens=432)],
+        lambda: [completed_event(bot_id='bot-b')],
+        derive_tokens,
+        4321,
+    ),
+}
+
+
+@pytest.mark.parametrize('cell', sorted(DIFFERENCING_CELLS))
+def test_single_answer_cannot_be_derived_by_relaxing_a_filter(writer_token, monkeypatch, cell):
+    member, other, derive, single_value = DIFFERENCING_CELLS[cell]
+    base = [completed_event(bot_id='bot-a', input_tokens=100, output_tokens=10) for _ in range(10)]
+    ingest(
+        writer_token,
+        *base,
+        *(feedback_event(event['answer_id'], occurred_at='2026-12-01T12:00:00Z') for event in base),
+        *member(),
+        *(event for _ in range(4) for event in other()),
+    )
+    token = reader()
+    params = {'bot_id': 'bot-a', 'granularity': 'day', 'group_by': 'bot'}
+    total = summary_ok(token)
+    assert total['suppressed'] is False and total[cell]['n'] == 11
+
+    monkeypatch.setattr(settings, 'min_group_size', 1)
+    assert derive(summary_ok(token)[cell], summary_ok(token, **params)[cell]) == single_value
+
+    monkeypatch.setattr(settings, 'min_group_size', 5)
+    narrow = summary_ok(token, **params)
+    assert narrow['suppressed'] is False and narrow['requests'] == 10
+    assert is_hidden(narrow[cell])
+    assert is_hidden(narrow['buckets'][0][cell]) and is_hidden(narrow['groups'][0][cell])
+
+    ingest(writer_token, *(event for _ in range(4) for event in member()))
+    widened = summary_ok(token, **params)
+    assert widened[cell]['n'] == 10 and not widened[cell].get('suppressed')
+    assert widened['buckets'][0][cell] == widened[cell] == widened['groups'][0][cell]
+    assert summary_ok(token)[cell]['n'] == 15
+
+
+def tier(value: str | None) -> dict:
+    return {'document_type': 'faq'} if value is None else {'tier': value}
+
+
+RELAXATIONS = {
+    'collection': ({'collection': 'service'}, {'collection_scope': ('hr',)}),
+    'metadata_value': ({'metadata_key': 'tier', 'metadata_value': 'a'}, {'metadata': tier('b')}),
+    'metadata_key': ({'metadata_key': 'tier'}, {'metadata': tier(None)}),
+    'from': ({'from': '2026-12-01T00:00:00Z'}, {'occurred_at': '2026-11-30T10:00:00Z'}),
+    'to': ({'to': '2026-12-02T00:00:00Z'}, {'occurred_at': '2026-12-02T10:00:00Z'}),
+    'period': (
+        {'from': '2026-12-01T00:00:00Z', 'to': '2026-12-02T00:00:00Z'}, {'occurred_at': '2026-12-02T10:00:00Z'},
+    ),
+    'bot_and_collection': (
+        {'bot_id': 'bot-a', 'collection': 'service'}, {'bot_id': 'bot-b', 'collection_scope': ('hr',)},
+    ),
+    'bot_and_metadata': (
+        {'bot_id': 'bot-a', 'metadata_key': 'tier', 'metadata_value': 'a'}, {'bot_id': 'bot-b', 'metadata': tier('b')},
+    ),
+}
+
+
+@pytest.mark.parametrize('relaxation', sorted(RELAXATIONS))
+def test_every_relaxable_filter_is_checked_for_differencing(writer_token, relaxation):
+    params, complement = RELAXATIONS[relaxation]
+    shared = {'bot_id': 'bot-a', 'metadata': tier('a')}
+    ingest(
+        writer_token,
+        *(completed_event(**shared) for _ in range(10)),
+        *(completed_event(**{**shared, **complement}, duration_ms=None) for _ in range(4)),
+        completed_event(**{**shared, **complement}, duration_ms=98765),
+    )
+    token = reader(allowed_collections=('service', 'hr'))
+    assert summary_ok(token)['latency_ms']['n'] == 11
+    narrow = summary_ok(token, **params)
+    assert narrow['suppressed'] is False and narrow['requests'] == 10
+    assert is_hidden(narrow['latency_ms'])
+    assert narrow['clarify_rate'] == {'value': 0.0, 'n': 10}
+
+    ingest(writer_token, *(completed_event(**{**shared, **complement}) for _ in range(4)))
+    assert summary_ok(token, **params)['latency_ms']['n'] == 10
+
+
+def test_combined_relaxation_protects_request_counts(writer_token):
+    ingest(
+        writer_token,
+        *(completed_event(bot_id='bot-a') for _ in range(10)),
+        completed_event(bot_id='bot-b', collection_scope=('hr',), duration_ms=None),
+    )
+    token = reader(allowed_collections=('service', 'hr'))
+    narrow = summary_ok(token, bot_id='bot-a', collection='service')
+    assert narrow['suppressed'] is True
+
+    other = {'bot_id': 'bot-b', 'collection_scope': ('hr',), 'duration_ms': None}
+    ingest(writer_token, *(completed_event(**other) for _ in range(4)))
+    narrow = summary_ok(token, bot_id='bot-a', collection='service')
+    assert narrow['suppressed'] is False and narrow['latency_ms'] == {
+        'median': 1000, 'p95': None, 'p95_suppressed': True, 'n': 10,
+    }
+
+
+def test_population_definitions_match_the_reported_denominators(writer_token, no_suppression):
+    events = [
+        completed_event(metadata=tier('a')),
+        completed_event(metadata=tier('a'), cited=None),
+        completed_event(metadata=tier('a'), cited=False, channel='openai'),
+        completed_event(metadata=tier('a'), outcome='clarify', duration_ms=None, ttft_ms=None),
+        completed_event(metadata=tier('a'), outcome='no_context', input_tokens=5, output_tokens=None),
+        completed_event(metadata=tier('a'), input_tokens=5, output_tokens=7),
+        failed_event(),
+    ]
+    events += [
+        feedback_event(events[0]['answer_id'], rating='helpful', occurred_at='2026-12-01T12:00:00Z'),
+        feedback_event(events[2]['answer_id'], rating='wrong', occurred_at='2026-12-01T12:00:00Z'),
+        feedback_event(events[6]['answer_id'], rating='outdated', occurred_at='2026-12-01T12:00:00Z'),
+    ]
+    ingest(writer_token, *events)
+    with SessionLocal() as db:
+        answers = list(db.scalars(select(Answer).where(Answer.tenant_id == TENANT)))
+    reported = summary_ok(reader())
+    members = {name: sum(map(member, answers)) for name, member in POPULATIONS.items()}
+    assert members == {'requests': reported['requests']} | {
+        population: reported[cell]['n'] for cell, population in CELL_POPULATIONS.items()
+    }
+
+
 def test_small_siblings_that_together_reach_the_minimum_keep_the_rest_visible(writer_token):
     ingest(
         writer_token,
@@ -519,11 +719,23 @@ def test_small_siblings_that_together_reach_the_minimum_keep_the_rest_visible(wr
     assert groups['small-1']['suppressed'] is True and groups['small-2']['suppressed'] is True
 
 
-def test_rate_cells_get_complementary_suppression():
-    assert complete_suppression([False, True, False], [10, 2, 6], 5) == [False, True, True]
-    assert complete_suppression([False, True, True], [10, 2, 3], 5) == [False, True, True]
-    assert complete_suppression([False, False], [3, 0], 5) == [False, False]
-    assert complete_suppression([True, False], [2, 0], 5) == [True, False]
+def disclosure(answers_by_bot: dict[str, int], minimum: int = 5) -> PopulationDisclosure:
+    rows = {PopulationRow(date(2026, 12, 1), bot, frozenset(), None): n for bot, n in answers_by_bot.items() if n}
+    return PopulationDisclosure(rows, None, minimum)
+
+
+@pytest.mark.parametrize(
+    'answers_by_bot, hidden_bots',
+    [
+        ({'a': 10, 'b': 2, 'c': 6}, {'b', 'c'}),
+        ({'a': 10, 'b': 2, 'c': 3}, {'b', 'c'}),
+        ({'a': 3, 'b': 0}, {'a'}),
+        ({'a': 10, 'b': 6}, set()),
+    ],
+)
+def test_small_values_get_complementary_suppression(answers_by_bot, hidden_bots):
+    population = disclosure(answers_by_bot)
+    assert {bot for bot in answers_by_bot if population.is_hidden((('bot', bot),), None, None)} == hidden_bots
 
 
 def test_metadata_filter_and_grouping(writer_token, no_suppression):

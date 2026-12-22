@@ -29,6 +29,7 @@ from tests.conftest import (
     post_logs,
     stored_records,
 )
+from tests.test_analytics import completed_event
 from tests.test_otlp_api import ORDERED_FIXTURES
 
 pytestmark = pytest.mark.postgres
@@ -262,3 +263,26 @@ def test_values_at_storage_limits_are_projected(pg_client, pg_sessions):
         assert {row.status for row in db.scalars(select(ProcessingJob))} == {'done'}
         answer = db.scalar(select(Answer))
         assert (answer.duration_ms, answer.feedback_revision) == (2**63 - 1, 2**31 - 1)
+
+
+def test_differencing_check_runs_on_postgres(pg_client, pg_sessions):
+    writer = _token(pg_sessions)
+    complement = {'bot_id': 'bot-b', 'collection_scope': ('hr',), 'metadata': {'tier': 'b'}}
+    events = [
+        *(completed_event(bot_id='bot-a', metadata={'tier': 'a'}) for _ in range(10)),
+        *(completed_event(**complement, duration_ms=None) for _ in range(4)),
+        completed_event(**complement, duration_ms=98765),
+    ]
+    for event in events:
+        assert post_event(pg_client, writer, event).status_code == 202
+    drain_jobs(pg_sessions)
+    reader = _token(pg_sessions, scopes=('analytics:read',), allowed_collections=('service', 'hr'))
+    filters = {'bot_id': 'bot-a', 'collection': 'service', 'from': '2026-12-01T00:00:00Z'}
+    for params in (filters, {**filters, 'metadata_key': 'tier', 'metadata_value': 'a'}):
+        response = pg_client.get(
+            '/v1/analytics/summary', params=params, headers={'Authorization': f'Bearer {reader}'}
+        )
+        assert response.status_code == 200, response.text
+        report = response.json()
+        assert report['requests'] == 10 and report['clarify_rate'] == {'value': 0.0, 'n': 10}
+        assert report['latency_ms'] == {'median': None, 'p95': None, 'n': None, 'suppressed': True}

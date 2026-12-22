@@ -1,44 +1,69 @@
-import dataclasses
-from datetime import datetime, timezone
+import uuid
+from collections import Counter, defaultdict
+from dataclasses import replace
+from datetime import date, datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import and_, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.events import error_response
 from app.core.auth import Principal, require_scope
 from app.core.config import settings
 from app.core.db import get_db
-from app.models.models import Answer, FeedbackHistory
+from app.models.models import Answer, AnswerSource, FeedbackHistory
 from app.services.access import (
     AnswerFilters,
     FilterRejected,
     answer_filter_clauses,
     answer_filter_params,
+    answer_metadata_values,
+    as_utc,
     effective_installation,
     matches_metadata,
     utc_iso,
     validate_filters,
     visible_answer_clauses,
 )
+from app.services.disclosure import (
+    BOT,
+    COLLECTION,
+    DIMENSIONS,
+    METADATA_KEY,
+    METADATA_VALUE,
+    Condition,
+    PopulationDisclosure,
+    PopulationRow,
+)
 from app.services.metrics import (
     COMPLETENESS_UNKNOWN,
+    POPULATIONS,
+    bucket_end,
+    bucket_start,
     bucketed_report,
     grouped_report,
-    has_known_usage,
     report_block,
 )
 
 router = APIRouter()
 
 UNASSIGNED_FEEDBACK_STATES = ('pending', 'orphaned')
-FILTER_DIMENSIONS = {
-    'period': ('from_', 'to'),
-    'bot': ('bot_id',),
-    'collection': ('collection',),
-    'metadata': ('metadata_key', 'metadata_value'),
-}
+POPULATION_COLUMNS = (
+    Answer.id,
+    Answer.occurred_at,
+    Answer.bot_id,
+    Answer.collection_scope,
+    Answer.channel,
+    Answer.status,
+    Answer.outcome,
+    Answer.citation_known,
+    Answer.feedback_rating,
+    Answer.duration_ms,
+    Answer.ttft_ms,
+    Answer.input_tokens,
+    Answer.output_tokens,
+)
 
 
 def _report_clauses(principal: Principal, installation_id: str, filters: AnswerFilters) -> list:
@@ -63,56 +88,52 @@ def _report_answers(db: Session, principal: Principal, installation_id: str, fil
     ]
 
 
-def _report_counts(
-    db: Session, principal: Principal, installation_id: str, filters: AnswerFilters
-) -> tuple[int, int]:
-    if filters.metadata_key is not None:
-        answers = _report_answers(db, principal, installation_id, filters)
-        return len(answers), sum(1 for answer in answers if has_known_usage(answer))
-    known_usage = and_(
-        Answer.status == 'completed', Answer.input_tokens.is_not(None), Answer.output_tokens.is_not(None)
-    )
-    requests, usage_known = db.execute(
-        select(func.count(Answer.id), func.count(Answer.id).filter(known_usage)).where(
-            *_report_clauses(principal, installation_id, filters)
+def _population_disclosures(
+    db: Session, principal: Principal, installation_id: str, metadata_key: str | None, min_group_size: int
+) -> dict[str, PopulationDisclosure]:
+    base = _report_clauses(principal, installation_id, AnswerFilters())
+    sources: dict[uuid.UUID, list] = defaultdict(list)
+    if metadata_key is not None:
+        query = select(AnswerSource.answer_ref, AnswerSource.source_metadata).join(AnswerSource.answer).where(*base)
+        for source in db.execute(query):
+            sources[source.answer_ref].append(source)
+    rows: dict[str, Counter[PopulationRow]] = {name: Counter() for name in POPULATIONS}
+    for answer in db.execute(select(*POPULATION_COLUMNS).where(*base)):
+        has_key = matches_metadata(sources[answer.id], metadata_key, None) if metadata_key is not None else False
+        row = PopulationRow(
+            day=as_utc(answer.occurred_at).date(),
+            bot=answer.bot_id,
+            collections=frozenset(answer.collection_scope),
+            metadata=frozenset(answer_metadata_values(sources[answer.id], metadata_key)) if has_key else None,
         )
-    ).one()
-    return requests, usage_known
+        for name, member in POPULATIONS.items():
+            if member(answer):
+                rows[name][row] += 1
+    return {name: PopulationDisclosure(counts, metadata_key, min_group_size) for name, counts in rows.items()}
 
 
-def relaxed_filters(filters: AnswerFilters) -> list[AnswerFilters]:
-    active = [
-        dimension
-        for dimension, fields in FILTER_DIMENSIONS.items()
-        if any(getattr(filters, field) is not None for field in fields)
-    ]
-    variants = [[dimension] for dimension in active]
-    if len(active) > 1:
-        variants.append(active)
-    return [
-        dataclasses.replace(filters, **dict.fromkeys(field for name in names for field in FILTER_DIMENSIONS[name]))
-        for names in variants
-    ]
+def _conditions(
+    filters: AnswerFilters, group_by: str | None = None, group_value: str | None = None
+) -> tuple[Condition, ...]:
+    group_dimension = {'metadata': METADATA_VALUE}.get(group_by, group_by)
+    candidates = (
+        (BOT, filters.bot_id),
+        (COLLECTION, filters.collection),
+        (METADATA_KEY, filters.metadata_key),
+        (METADATA_VALUE, filters.metadata_value),
+        (group_dimension, group_value),
+    )
+    conditions = {(dimension, value) for dimension, value in candidates if value is not None}
+    return tuple(sorted(conditions, key=lambda condition: (DIMENSIONS.index(condition[0]), condition[1])))
 
 
-def small_complements(
-    db: Session,
-    principal: Principal,
-    installation_id: str,
-    filters: AnswerFilters,
-    answers: list[Answer],
-    min_group_size: int,
-) -> tuple[bool, set[str]]:
-    matched = len(answers)
-    matched_usage_known = sum(1 for answer in answers if has_known_usage(answer))
-    hidden_cells: set[str] = set()
-    for relaxed in relaxed_filters(filters):
-        requests, usage_known = _report_counts(db, principal, installation_id, relaxed)
-        if 0 < requests - matched < min_group_size:
-            return True, set()
-        if 0 < usage_known - matched_usage_known < min_group_size:
-            hidden_cells.add('tokens')
-    return False, hidden_cells
+def _whole_days(filters: AnswerFilters) -> AnswerFilters:
+    start, end = filters.from_, filters.to
+    if start is not None:
+        start = bucket_start(start, 'day')
+    if end is not None and end != bucket_start(end, 'day') and end.date() < date.max:
+        end = bucket_end(bucket_start(end, 'day'), 'day')
+    return replace(filters, from_=start, to=end)
 
 
 def _unassigned_feedback(
@@ -153,9 +174,26 @@ def analytics_summary(
         return error_response(exc.status_code, exc.code, exc.detail)
 
     as_of = datetime.now(timezone.utc)
+    filters = _whole_days(filters)
     answers = _report_answers(db, principal, installation_id, filters)
     min_group_size = settings.min_group_size
-    hide_all, hidden_cells = small_complements(db, principal, installation_id, filters, answers, min_group_size)
+    disclosures = _population_disclosures(db, principal, installation_id, filters.metadata_key, min_group_size)
+    conditions = _conditions(filters)
+
+    def hidden_populations(
+        selection: tuple[Condition, ...], start: datetime | None = filters.from_, end: datetime | None = filters.to
+    ) -> set[str]:
+        first = start.date() if start is not None else None
+        last = end.date() if end is not None else None
+        return {name for name, population in disclosures.items() if population.is_hidden(selection, first, last)}
+
+    def hidden_in_bucket(start: datetime, end: datetime) -> set[str]:
+        return hidden_populations(
+            conditions,
+            start if filters.from_ is None else max(start, filters.from_),
+            end if filters.to is None else min(end, filters.to),
+        )
+
     return {
         'tenant_id': principal.tenant_id,
         'installation_id': installation_id,
@@ -170,17 +208,17 @@ def analytics_summary(
         'as_of': utc_iso(as_of),
         'completeness': COMPLETENESS_UNKNOWN,
         'min_group_size': min_group_size,
-        **report_block(answers, min_group_size, hide_all=hide_all, hidden_cells=hidden_cells),
+        **report_block(answers, hidden_populations(conditions), min_group_size),
         'granularity': granularity,
-        'buckets': (
-            bucketed_report(answers, granularity, min_group_size, hide_all=hide_all, hidden_cells=hidden_cells)
-            if granularity
-            else None
-        ),
+        'buckets': bucketed_report(answers, granularity, min_group_size, hidden_in_bucket) if granularity else None,
         'group_by': group_by,
         'groups': (
             grouped_report(
-                answers, group_by, filters.metadata_key, min_group_size, hide_all=hide_all, hidden_cells=hidden_cells
+                answers,
+                group_by,
+                filters.metadata_key,
+                min_group_size,
+                lambda value: hidden_populations(_conditions(filters, group_by, value)),
             )
             if group_by
             else None

@@ -128,17 +128,66 @@ def test_every_pod_runs_unprivileged_without_an_api_token():
 
 def test_ports_and_probes_match_what_the_images_serve():
     docs = _render()
-    for component, port, path in (('api', 8000, '/health'), ('frontend', 3000, '/login')):
+    for component, port, live, ready in (('api', 8000, '/live', '/health'), ('frontend', 3000, '/login', '/login')):
         container = _pod(docs, component)['containers'][0]
         assert container['ports'] == [{'name': 'http', 'containerPort': port, 'protocol': 'TCP'}]
-        for probe in ('livenessProbe', 'readinessProbe'):
-            assert container[probe]['httpGet'] == {'path': path, 'port': 'http'}
+        assert container['livenessProbe']['httpGet'] == {'path': live, 'port': 'http'}
+        assert container['readinessProbe']['httpGet'] == {'path': ready, 'port': 'http'}
     assert _pod(docs, 'worker')['containers'][0]['args'] == ['python', '-m', 'app.worker']
+
+
+def test_api_has_ten_minutes_to_migrate_before_liveness_applies():
+    container = _pod(_render(), 'api')['containers'][0]
+    startup = container['startupProbe']
+    assert startup['httpGet'] == container['livenessProbe']['httpGet']
+    assert startup['periodSeconds'] * startup['failureThreshold'] >= 600
+    disabled = _render({'api': {'probes': {'startup': {'enabled': False}}}})
+    assert 'startupProbe' not in _pod(disabled, 'api')['containers'][0]
 
 
 def test_database_volume_outlives_the_release():
     claim = _render()['PersistentVolumeClaim', f'{NAME}-postgres']
     assert claim['metadata']['annotations'] == {'helm.sh/resource-policy': 'keep'}
+
+
+def test_cnpg_cluster_and_its_backup_store_outlive_the_release():
+    def annotations(cluster: dict, store: dict) -> list[dict]:
+        plugin = {'enabled': True, 'destinationPath': 's3://backups/', 'objectStoreAnnotations': store}
+        docs = _render(CNPG, {'postgresql': {'cnpg': {'annotations': cluster, 'barmanCloudPlugin': plugin}}})
+        return [docs[kind, f'{NAME}-pg']['metadata']['annotations'] for kind in ('Cluster', 'ObjectStore')]
+
+    keep = {'helm.sh/resource-policy': 'keep'}
+    assert annotations({}, {}) == [keep, keep]
+    assert annotations({'team': 'a'}, {'team': 'b'}) == [keep | {'team': 'a'}, keep | {'team': 'b'}]
+    own = {'helm.sh/resource-policy': 'delete'}
+    assert annotations(own, own) == [own, own]
+
+
+def _pod_annotations(docs: dict) -> dict[str, dict | None]:
+    return {
+        name.removeprefix(f'{NAME}-'): doc['spec']['template']['metadata'].get('annotations')
+        for (kind, name), doc in docs.items() if kind == 'Deployment'
+    }
+
+
+def test_changed_secret_values_restart_the_pods_that_read_them():
+    first = _pod_annotations(_render(CREATED_SECRETS, existing_secret=False))
+    changed = {'secrets': {'values': {'PULSE_SECRET_KEY': SECRET_B}}}
+    second = _pod_annotations(_render(CREATED_SECRETS, changed, existing_secret=False))
+    relabeled = {'global': {'commonLabels': {'team': 'a'}}}
+    assert _pod_annotations(_render(CREATED_SECRETS, relabeled, existing_secret=False)) == first
+    assert first['postgres'] is None and second['postgres'] is None
+    for component in ('api', 'worker', 'frontend'):
+        assert set(first[component]) == {'checksum/secrets'}
+        assert first[component] != second[component]
+    assert set(_pod_annotations(_render()).values()) == {None}
+
+
+def test_secret_checksum_keeps_other_pod_annotations():
+    layer = {'global': {'podAnnotations': {'team': 'a'}}, 'api': {'podAnnotations': {'scrape': 'true'}}}
+    annotations = _pod_annotations(_render(CREATED_SECRETS, layer, existing_secret=False))
+    assert set(annotations['api']) == {'checksum/secrets', 'team', 'scrape'}
+    assert set(annotations['worker']) == {'checksum/secrets', 'team'}
 
 
 def test_password_is_declared_before_the_url_that_expands_it():
@@ -297,6 +346,65 @@ def test_cnpg_backup_needs_a_destination():
     assert docs['ScheduledBackup', f'{NAME}-pg']['spec']['cluster'] == {'name': f'{NAME}-pg'}
     message = _failure(_merge(CNPG, {'postgresql': {'cnpg': {'barmanCloudPlugin': {'enabled': True}}}}))
     assert 'destinationPath' in message
+
+
+def _recovery(recovery: dict, plugin: dict | None = None, **bootstrap) -> dict:
+    cnpg = {'bootstrap': {'recovery': recovery} | bootstrap, 'barmanCloudPlugin': plugin or {}}
+    return _merge(CNPG, {'postgresql': {'cnpg': cnpg}})
+
+
+def test_cnpg_cluster_is_recovered_from_a_backup():
+    plugin = {'enabled': True, 'destinationPath': 's3://backups/', 'serverName': 'second'}
+    cluster = _render(_recovery({'serverName': f'{NAME}-pg'}, plugin))['Cluster', f'{NAME}-pg']['spec']
+    assert cluster['bootstrap'] == {'recovery': {'source': 'origin', 'database': 'pulse', 'owner': 'pulse'}}
+    assert cluster['externalClusters'] == [{'name': 'origin', 'plugin': {
+        'name': 'barman-cloud.cloudnative-pg.io',
+        'parameters': {'barmanObjectName': f'{NAME}-pg', 'serverName': f'{NAME}-pg'},
+    }}]
+    assert cluster['plugins'][0]['parameters']['serverName'] == 'second'
+
+
+def test_cnpg_recovery_accepts_another_store_a_target_time_and_an_own_password():
+    recovery = {'objectStoreName': 'old-store', 'serverName': 'old', 'targetTime': '2026-12-22T10:00:00Z'}
+    docs = _render(_recovery(recovery, initdb={'secret': {'name': 'owner'}}))
+    cluster = docs['Cluster', f'{NAME}-pg']['spec']
+    assert cluster['bootstrap'] == {'recovery': {
+        'source': 'origin', 'database': 'pulse', 'owner': 'pulse', 'secret': {'name': 'owner'},
+        'recoveryTarget': {'targetTime': '2026-12-22T10:00:00Z'},
+    }}
+    assert cluster['externalClusters'][0]['plugin']['parameters'] == {
+        'barmanObjectName': 'old-store', 'serverName': 'old',
+    }
+    assert _ref(_env(docs, 'api')['PULSE_POSTGRES_PASSWORD'])['name'] == 'owner'
+
+
+def test_cnpg_without_recovery_starts_with_an_empty_database():
+    cluster = _render(CNPG)['Cluster', f'{NAME}-pg']['spec']
+    assert set(cluster['bootstrap']) == {'initdb'}
+    assert 'externalClusters' not in cluster
+
+
+@pytest.mark.parametrize('recovery, plugin, expected', [
+    ({'targetTime': '2026-12-22T10:00:00Z'}, {}, 'recovery.serverName'),
+    ({'serverName': 'old'}, {}, 'recovery.objectStoreName'),
+    ({'serverName': f'{NAME}-pg'}, {'enabled': True}, 'barmanCloudPlugin.serverName'),
+    ({'serverName': 'old'}, {'enabled': True, 'serverName': 'old'}, 'barmanCloudPlugin.serverName'),
+])
+def test_cnpg_recovery_that_cannot_work_fails(recovery, plugin, expected):
+    if plugin:
+        plugin = plugin | {'destinationPath': 's3://backups/'}
+    assert expected in _failure(_recovery(recovery, plugin))
+
+
+@pytest.mark.parametrize('url', ['pulse.example.com', 'pulse.example.com:443', 'ftp://pulse.example.com', 'https://'])
+def test_public_address_without_http_scheme_fails(url):
+    assert 'PULSE_UI_BASE_URL' in _failure({'config': {'frontend': {'PULSE_UI_BASE_URL': url}}})
+
+
+@pytest.mark.parametrize('url', ['', None, 'http://localhost:3090', 'https://pulse.example', 'HTTPS://pulse.test/x'])
+def test_public_address_is_optional_and_passed_through(url):
+    values = _values(_render({'config': {'frontend': {'PULSE_UI_BASE_URL': url}}}), 'frontend')
+    assert values.get('PULSE_UI_BASE_URL') == url
 
 
 def test_only_api_and_worker_reach_the_bundled_database():

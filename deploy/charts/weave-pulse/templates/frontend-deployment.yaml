@@ -22,7 +22,7 @@ spec:
     metadata:
       labels:
         {{- include "weave-pulse.podLabels" (dict "ctx" $ "component" "frontend" "extra" $c.podLabels) | nindent 8 }}
-      {{- with include "weave-pulse.podAnnotations" (dict "ctx" $ "extra" $c.podAnnotations) }}
+      {{- with include "weave-pulse.servicePodAnnotations" (dict "ctx" $ "extra" $c.podAnnotations) }}
       annotations:
         {{- . | nindent 8 }}
       {{- end }}

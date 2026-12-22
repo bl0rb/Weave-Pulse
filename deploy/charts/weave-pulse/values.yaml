@@ -78,9 +78,15 @@ api:
     capabilities:
       drop: ["ALL"]
   probes:
+    startup:
+      enabled: true
+      path: /live
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 60
     liveness:
       enabled: true
-      path: /health
+      path: /live
       initialDelaySeconds: 20
       periodSeconds: 10
       timeoutSeconds: 3
@@ -209,6 +215,10 @@ postgresql:
         encoding: UTF8
         localeCollate: ""
         localeCType: ""
+      recovery:
+        objectStoreName: ""
+        serverName: ""
+        targetTime: ""
     storage:
       size: 20Gi
       storageClassName: ""

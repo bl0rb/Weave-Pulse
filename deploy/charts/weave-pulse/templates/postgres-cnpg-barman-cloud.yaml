@@ -12,10 +12,10 @@
 apiVersion: barmancloud.cnpg.io/v1
 kind: ObjectStore
 metadata:
-  name: {{ default $clusterName $p.objectStoreName }}
+  name: {{ include "weave-pulse.cnpgObjectStoreName" . }}
   labels:
     {{- include "weave-pulse.labels" (dict "ctx" $ "component" "postgres") | nindent 4 }}
-  {{- $ann := include "weave-pulse.annotations" (dict "ctx" $ "extra" $p.objectStoreAnnotations) }}
+  {{- $ann := include "weave-pulse.annotations" (dict "ctx" $ "extra" (merge (deepCopy (default dict $p.objectStoreAnnotations)) (dict "helm.sh/resource-policy" "keep"))) }}
   {{- with $ann }}
   annotations:
     {{- . | nindent 4 }}

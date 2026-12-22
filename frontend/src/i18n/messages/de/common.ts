@@ -127,6 +127,8 @@ export const common = {
   'error.golden_set_conflict': 'Diese Version gibt es bereits mit anderem Inhalt.',
   'error.golden_set_in_use':
     'Mit dieser Version läuft oder wartet gerade ein Lauf. Bitte sein Ende abwarten oder ihn stoppen.',
+  'error.golden_set_used_elsewhere':
+    'Mit dieser Version gibt es Läufe anderer Installationen. Löschen kann sie nur ein Token, das für alle Installationen gilt.',
   'error.too_many_group_values':
     'Dieses Metadatum hat zu viele verschiedene Werte für eine Aufschlüsselung. Bitte anders gruppieren; einzelne Werte lassen sich oben im Filter eingeben.',
   'error.group_by_conflict':

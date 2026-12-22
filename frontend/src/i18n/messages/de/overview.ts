@@ -79,6 +79,8 @@ export const overview = {
   'gaps.pendingHint': 'Antwort noch nicht eingetroffen, ganze Installation',
   'gaps.orphaned': 'Verwaiste Bewertungen',
   'gaps.orphanedHint': 'Antwort nie eingetroffen, ganze Installation',
+  'gaps.events': 'Nicht verarbeitete Ereignisse',
+  'gaps.eventsHint': 'endgültig gescheitert, ganze Installation',
   'gaps.citation': 'Quellenangabe unbekannt',
   'gaps.citationHint': 'nicht in der Quellenquote',
   'gaps.rating': 'Bewertung unbekannter Art',

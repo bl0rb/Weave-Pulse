@@ -375,7 +375,7 @@ def test_acknowledged_erasure_hides_the_answer_before_it_is_processed(writer_tok
         assert post_event(client, writer_token, erasure).status_code == 202
     report = summary_ok(reader(scopes=('analytics:read', 'quality:admin')), group_by='bot')
     assert (report['requests'], report['answered'], report['groups'][0]['requests']) == (1, 0, 1)
-    assert report['data_gaps'] == {'feedback_unassigned': {'pending': 0, 'orphaned': 0}}
+    assert report['data_gaps'] == {'events_failed': 0, 'feedback_unassigned': {'pending': 0, 'orphaned': 0}}
 
 
 def test_time_range_and_granularity(writer_token, no_suppression):
@@ -823,9 +823,11 @@ def test_metadata_filter_and_grouping(writer_token, no_suppression):
 
 def test_unassigned_feedback_is_shown_to_admins_only(writer_token, no_suppression):
     ingest(writer_token, feedback_event(new_uuid(), occurred_at='2026-12-01T12:00:00Z'))
-    assert summary_ok(reader())['data_gaps'] == {'feedback_unassigned': {'pending': None, 'orphaned': None}}
+    assert summary_ok(reader())['data_gaps'] == {
+        'events_failed': None, 'feedback_unassigned': {'pending': None, 'orphaned': None},
+    }
     admin = reader(scopes=('analytics:read', 'quality:admin'))
-    assert summary_ok(admin)['data_gaps'] == {'feedback_unassigned': {'pending': 1, 'orphaned': 0}}
+    assert summary_ok(admin)['data_gaps'] == {'events_failed': 0, 'feedback_unassigned': {'pending': 1, 'orphaned': 0}}
 
 
 def test_unassigned_benchmark_feedback_is_not_a_production_data_gap(writer_token, no_suppression):
@@ -833,13 +835,45 @@ def test_unassigned_benchmark_feedback_is_not_a_production_data_gap(writer_token
     benchmark.update(purpose='benchmark', run_id='run-1', query_id='service-017')
     ingest(writer_token, benchmark, feedback_event(new_uuid(), occurred_at='2026-12-01T12:05:00Z'))
     admin = reader(scopes=('analytics:read', 'quality:admin'))
-    assert summary_ok(admin)['data_gaps'] == {'feedback_unassigned': {'pending': 1, 'orphaned': 0}}
+    assert summary_ok(admin)['data_gaps'] == {'events_failed': 0, 'feedback_unassigned': {'pending': 1, 'orphaned': 0}}
 
     later = datetime.now(timezone.utc) + timedelta(hours=settings.pending_feedback_ttl_hours, minutes=1)
     with SessionLocal() as db:
         assert orphan_pending_feedback(db, later) == 2
         db.commit()
-    assert summary_ok(admin)['data_gaps'] == {'feedback_unassigned': {'pending': 0, 'orphaned': 1}}
+    assert summary_ok(admin)['data_gaps'] == {'events_failed': 0, 'feedback_unassigned': {'pending': 0, 'orphaned': 1}}
+
+
+def test_failed_events_are_counted_for_admins_only(writer_token, no_suppression, monkeypatch):
+    erased_id = new_uuid()
+    benchmark = completed_event()
+    benchmark.update(purpose='benchmark', run_id='run-1', query_id='service-017')
+    elsewhere = completed_event()
+    elsewhere['installation_id'] = 'weave-eu-02'
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('boom')
+
+    with monkeypatch.context() as patched:
+        patched.setattr('app.worker.project_inbox_event', broken)
+        patched.setattr(settings, 'job_max_attempts', 1)
+        ingest(
+            writer_token,
+            completed_event(),
+            completed_event(occurred_at='2026-12-20T10:00:00Z'),
+            completed_event(answer_id=erased_id),
+            benchmark,
+        )
+        ingest(make_token(installation_id='weave-eu-02'), elsewhere)
+    erasure = load_fixture('erasure_requested')
+    erasure.update(event_id=new_uuid(), answer_id=erased_id, occurred_at='2026-12-05T10:00:00Z')
+    erasure['data'] = {'scope': 'all'}
+    ingest(writer_token, erasure)
+
+    period = {'from': '2026-12-01T00:00:00Z', 'to': '2026-12-08T00:00:00Z'}
+    assert summary_ok(reader(), **period)['data_gaps']['events_failed'] is None
+    admin = reader(scopes=('analytics:read', 'quality:admin'))
+    assert summary_ok(admin, **period)['data_gaps']['events_failed'] == 1
 
 
 def test_bucket_boundaries():

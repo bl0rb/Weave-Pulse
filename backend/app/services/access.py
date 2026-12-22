@@ -17,6 +17,7 @@ from app.models.models import (
     ErasureMarker,
     EvalRun,
     EvalRunCollection,
+    EventInbox,
     FeedbackHistory,
 )
 
@@ -99,7 +100,7 @@ def effective_installation(principal: Principal, filters: AnswerFilters) -> str 
     return filters.installation_id or principal.installation_id
 
 
-def erasure_requested(record: type[Answer] | type[FeedbackHistory]) -> ColumnElement[bool]:
+def erasure_requested(record: type[Answer] | type[FeedbackHistory] | type[EventInbox]) -> ColumnElement[bool]:
     return exists().where(
         ErasureMarker.tenant_id == record.tenant_id,
         ErasureMarker.installation_id == record.installation_id,

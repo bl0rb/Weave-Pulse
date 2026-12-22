@@ -9,6 +9,7 @@ from app.core.auth import SCOPES, issue_token
 from app.core.db import SessionLocal
 from app.models.models import ApiToken
 from app.services.demo_seed import seed_demo
+from app.worker import reopen_failed_jobs
 
 
 def run_create_token(
@@ -73,6 +74,14 @@ def run_list_tokens(*, tenant_id: str | None) -> int:
     return 0
 
 
+def run_retry_failed_events() -> int:
+    with SessionLocal() as db:
+        reopened = reopen_failed_jobs(db)
+        db.commit()
+    print(f'reopened {reopened} failed events')
+    return 0
+
+
 def run_seed_demo(
     *,
     tenant_id: str,
@@ -125,6 +134,8 @@ def build_parser() -> argparse.ArgumentParser:
     listing = commands.add_parser('list-tokens')
     listing.add_argument('--tenant')
 
+    commands.add_parser('retry-failed-events')
+
     seed = commands.add_parser('seed-demo')
     seed.add_argument('--tenant', default='demo')
     seed.add_argument('--installation', default='weave-demo-01')
@@ -149,6 +160,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == 'revoke-token':
         return run_revoke_token(token_id=args.id)
+    if args.command == 'retry-failed-events':
+        return run_retry_failed_events()
     if args.command == 'seed-demo':
         return run_seed_demo(
             tenant_id=args.tenant,

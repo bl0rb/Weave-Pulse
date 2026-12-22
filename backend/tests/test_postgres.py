@@ -1,5 +1,8 @@
 import asyncio
 import dataclasses
+import os
+import subprocess
+import sys
 import threading
 import uuid
 from pathlib import Path
@@ -20,7 +23,7 @@ from app.models.models import Answer, EventInbox, FeedbackHistory, ProcessingJob
 from app.services.event_validation import EventRejected, validate_envelope
 from app.services.ingest import ingest_event
 from app.services.projection import lock_answer
-from app.worker import process_next_job
+from app.worker import JOB_FAILED, process_next_job, reopen_failed_jobs
 from tests.conftest import (
     drain_jobs,
     load_fixture,
@@ -104,6 +107,33 @@ def test_migrations_up_and_down_match_models(postgres_url):
         assert TABLES <= set(inspect(engine).get_table_names())
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize('revision', [None, 'head', '9999_future'])
+def test_entrypoint_explains_an_unknown_database_revision(postgres_url, tmp_path, revision):
+    if revision is not None:
+        command.upgrade(_alembic_config(), 'head')
+    if revision == '9999_future':
+        engine = create_engine(postgres_url)
+        with engine.begin() as connection:
+            connection.execute(text('UPDATE alembic_version SET version_num = :revision'), {'revision': revision})
+        engine.dispose()
+    server = tmp_path / 'uvicorn'
+    server.write_text('#!/bin/sh\necho server started\n')
+    server.chmod(0o755)
+    env = os.environ | {
+        'PATH': f'{tmp_path}:{Path(sys.executable).parent}:{os.environ["PATH"]}',
+        'PULSE_DATABASE_URL': postgres_url,
+        'RUN_ALEMBIC_ON_STARTUP': 'true',
+    }
+    result = subprocess.run(
+        ['sh', 'entrypoint.sh'], cwd=BACKEND_DIR, env=env, capture_output=True, text=True, timeout=60
+    )
+    known = revision != '9999_future'
+    assert (result.returncode == 0) is known, result.stderr
+    assert ('server started' in result.stdout) is known
+    assert ("database revision '9999_future' is unknown" in result.stderr) is not known
+    assert ('RUN_ALEMBIC_ON_STARTUP=false' in result.stderr) is not known
 
 
 def _race(count: int, target) -> list:
@@ -205,6 +235,26 @@ def test_parallel_workers_attach_feedback(pg_sessions):
         assert set(db.scalars(select(FeedbackHistory.state))) == {'attached'}
         assert set(db.scalars(select(Answer.feedback_rating))) == {'wrong'}
         assert db.scalar(select(func.count()).select_from(Answer)) == 15
+
+
+def test_failed_events_are_counted_and_reopened(pg_client, pg_sessions):
+    reader = _token(pg_sessions, scopes=('analytics:read', 'quality:admin'), allowed_collections=('service',))
+    headers = {'Authorization': f'Bearer {reader}'}
+    assert post_event(pg_client, _token(pg_sessions), completed_event()).status_code == 202
+    with pg_sessions() as db:
+        db.scalar(select(ProcessingJob)).status = JOB_FAILED
+        db.scalar(select(EventInbox)).status = JOB_FAILED
+        db.commit()
+    for failed, processed in ((1, True), (0, False)):
+        report = pg_client.get('/v1/analytics/summary', headers=headers).json()
+        assert report['data_gaps']['events_failed'] == failed
+        with pg_sessions() as db:
+            assert reopen_failed_jobs(db) == failed
+            db.commit()
+            assert process_next_job(db) is processed
+    with pg_sessions() as db:
+        assert db.scalar(select(EventInbox.status)) == 'processed'
+        assert db.scalar(select(func.count()).select_from(Answer)) == 1
 
 
 def test_advisory_lock_is_taken(pg_sessions):

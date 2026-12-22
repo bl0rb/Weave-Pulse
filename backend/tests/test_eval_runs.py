@@ -1538,6 +1538,24 @@ def test_delete_golden_set_requires_scope_and_tenant(weave, token):
     assert _get(token, '/v1/golden-sets/service-de/1').status_code == 200
 
 
+def test_installation_token_does_not_delete_runs_of_other_installations(weave, token):
+    other_installation = 'weave-eu-02'
+    settings.weave_targets[other_installation] = settings.weave_targets[INSTALLATION]
+    scopes = ('eval:run', 'quality:admin')
+    tenant_wide = make_token(scopes, installation_id=None, allowed_collections=('service',))
+    create_golden_set(token)
+    run_ids = [completed_run(token)['run_id']]
+    run_ids.append(start_run(tenant_wide, installation_id=other_installation))
+    run_worker()
+
+    response = _delete_set(client, _headers(token))
+    assert (response.status_code, response.json()['code']) == (409, 'golden_set_used_elsewhere')
+    assert [len(get_run(tenant_wide, run_id)['results']) for run_id in run_ids] == [len(CASES)] * 2
+
+    assert _delete_set(client, _headers(tenant_wide)).status_code == 204
+    assert [_get(tenant_wide, f'/v1/eval/runs/{run_id}').status_code for run_id in run_ids] == [404, 404]
+
+
 def test_active_run_that_loses_its_baseline_is_inconclusive(weave, token):
     create_golden_set(token)
     baseline = completed_run(token)

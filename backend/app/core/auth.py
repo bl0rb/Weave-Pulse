@@ -53,7 +53,11 @@ def issue_token(
         raise ValueError(f'unknown scopes: {", ".join(unknown)}')
     if not scope_list:
         raise ValueError('at least one scope is required')
-    if 'events:write' in scope_list and not installation_id:
+    if not tenant_id.strip():
+        raise ValueError('the tenant must not be empty')
+    if installation_id is not None and not installation_id.strip():
+        raise ValueError('the installation must not be empty')
+    if 'events:write' in scope_list and installation_id is None:
         raise ValueError('events:write requires an installation')
     if expires_days is not None and expires_days < 1:
         raise ValueError('expires_days must be at least 1')
@@ -63,7 +67,7 @@ def issue_token(
         token_sha256=hash_token(raw_token),
         label=label,
         tenant_id=tenant_id,
-        installation_id=installation_id or None,
+        installation_id=installation_id,
         scopes=scope_list,
         allowed_collections=sorted(set(allowed_collections)),
         expires_at=expires_at,

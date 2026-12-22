@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import func, select, update
 
+from app import cli
 from app.core.config import settings
 from app.core.crypto import decrypt_content
 from app.core.db import SessionLocal
@@ -463,6 +464,42 @@ def test_maintenance_reopens_only_failed_erasures(writer_token):
         assert db.scalar(select(func.count()).select_from(Answer)) == 0
         assert db.scalar(select(ErasureMarker)).applied_at is not None
         assert db.scalar(select(ProcessingJob)).status == 'failed'
+
+
+def test_failed_events_are_projected_after_a_retry(writer_token, monkeypatch, caplog, capsys):
+    envelope = load_fixture('answer_completed')
+    _send(writer_token, envelope)
+    with SessionLocal() as db, caplog.at_level(logging.ERROR, logger='app.worker'):
+        _fail_all_attempts(db, monkeypatch, settings.job_max_attempts)
+    assert f"event {envelope['event_id']} not processed after {settings.job_max_attempts} attempts" in caplog.text
+    assert _send(writer_token, envelope) == 'duplicate'
+    assert drain_jobs() == 0
+
+    assert cli.main(['retry-failed-events']) == 0
+    assert 'reopened 1 failed events' in capsys.readouterr().out
+    with SessionLocal() as db:
+        job = db.scalar(select(ProcessingJob))
+        assert (job.status, job.attempts, job.finished_at) == ('pending', 0, None)
+        assert db.scalar(select(EventInbox.status)) == 'pending'
+    assert drain_jobs() == 1
+    with SessionLocal() as db:
+        assert _answer(db).status == 'completed'
+        assert db.scalar(select(EventInbox.status)) == 'processed'
+    assert cli.main(['retry-failed-events']) == 0
+    assert 'reopened 0 failed events' in capsys.readouterr().out
+
+
+def test_retried_event_of_an_erased_answer_stays_suppressed(writer_token, monkeypatch):
+    _send(writer_token, load_fixture('answer_completed'))
+    with SessionLocal() as db:
+        _fail_all_attempts(db, monkeypatch, settings.job_max_attempts)
+    _send(writer_token, load_fixture('erasure_requested'))
+    drain_jobs()
+    assert cli.main(['retry-failed-events']) == 0
+    assert drain_jobs() == 1
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(Answer)) == 0
+        assert set(db.scalars(select(EventInbox.status))) == {'processed', 'suppressed'}
 
 
 def test_maintenance_removes_only_finished_jobs(writer_token):

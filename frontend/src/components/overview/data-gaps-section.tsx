@@ -16,6 +16,7 @@ export function DataGapsSection({ summary }: { summary: AnalyticsSummary }) {
     { key: 'cancelled', value: summary.cancelled },
     { key: 'pending', value: pending, restricted: !mayReadUnassigned },
     { key: 'orphaned', value: orphaned, restricted: !mayReadUnassigned },
+    { key: 'events', value: summary.data_gaps.events_failed, restricted: !mayReadUnassigned },
     { key: 'citation', value: summary.citation_unknown },
     { key: 'rating', value: summary.feedback_unknown_rating },
     { key: 'usage', value: summary.token_usage_unknown },

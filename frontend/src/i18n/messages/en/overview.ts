@@ -80,6 +80,8 @@ export const overview: Record<keyof typeof de, string> = {
   'gaps.pendingHint': 'answer has not arrived yet, whole installation',
   'gaps.orphaned': 'Orphaned ratings',
   'gaps.orphanedHint': 'answer never arrived, whole installation',
+  'gaps.events': 'Unprocessed events',
+  'gaps.eventsHint': 'failed permanently, whole installation',
   'gaps.citation': 'Citations unknown',
   'gaps.citationHint': 'not in the citation rate',
   'gaps.rating': 'Unknown kind of rating',

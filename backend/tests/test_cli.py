@@ -45,6 +45,18 @@ def test_reader_token_with_collections(capsys):
         assert token.expires_at is not None
 
 
+@pytest.mark.parametrize(
+    'tenant, installation', [('demo', ''), ('demo', '  '), ('', 'weave-eu-01'), ('  ', 'weave-eu-01')]
+)
+def test_blank_tenant_or_installation_is_refused(capsys, tenant, installation):
+    assert cli.main([
+        'create-token', '--label', 'x', '--tenant', tenant, '--installation', installation, '--scope', 'answers:read',
+    ]) == 1
+    assert 'must not be empty' in capsys.readouterr().err
+    with SessionLocal() as db:
+        assert db.scalar(select(ApiToken)) is None
+
+
 def test_writer_token_requires_installation(capsys):
     assert cli.main(['create-token', '--label', 'x', '--tenant', 'demo', '--scope', 'events:write']) == 1
     assert 'installation' in capsys.readouterr().err

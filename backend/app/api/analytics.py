@@ -12,7 +12,7 @@ from app.api.events import error_response
 from app.core.auth import Principal, require_scope
 from app.core.config import settings
 from app.core.db import get_db
-from app.models.models import Answer, AnswerMetadata, FeedbackHistory
+from app.models.models import Answer, AnswerMetadata, EventInbox, FeedbackHistory, ProcessingJob
 from app.services.access import (
     AnswerFilters,
     FilterRejected,
@@ -50,6 +50,7 @@ from app.services.metrics import (
     report_block,
     summarize,
 )
+from app.worker import JOB_FAILED
 
 router = APIRouter()
 
@@ -186,6 +187,30 @@ def _unassigned_feedback(
     return {state: counts.get(state, 0) for state in UNASSIGNED_FEEDBACK_STATES}
 
 
+def _failed_events(
+    db: Session, principal: Principal, installation_id: str, filters: AnswerFilters
+) -> int | None:
+    if 'quality:admin' not in principal.scopes:
+        return None
+    query = (
+        select(func.count())
+        .select_from(ProcessingJob)
+        .join(EventInbox, EventInbox.id == ProcessingJob.inbox_id)
+        .where(
+            ProcessingJob.status == JOB_FAILED,
+            EventInbox.tenant_id == principal.tenant_id,
+            EventInbox.installation_id == installation_id,
+            EventInbox.payload['purpose'].as_string() == 'production',
+            ~erasure_requested(EventInbox),
+        )
+    )
+    if filters.from_ is not None:
+        query = query.where(EventInbox.occurred_at >= filters.from_)
+    if filters.to is not None:
+        query = query.where(EventInbox.occurred_at < filters.to)
+    return db.scalar(query)
+
+
 @router.get('/v1/analytics/summary')
 def analytics_summary(
     filters: AnswerFilters = Depends(answer_filter_params),
@@ -264,5 +289,8 @@ def analytics_summary(
             if group_by
             else None
         ),
-        'data_gaps': {'feedback_unassigned': _unassigned_feedback(db, principal, installation_id, filters)},
+        'data_gaps': {
+            'events_failed': _failed_events(db, principal, installation_id, filters),
+            'feedback_unassigned': _unassigned_feedback(db, principal, installation_id, filters),
+        },
     }

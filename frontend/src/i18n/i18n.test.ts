@@ -25,6 +25,7 @@ describe('messages', () => {
     'common.error.too_many_group_values',
     'common.error.group_by_conflict',
     'common.error.golden_set_in_use',
+    'common.error.golden_set_used_elsewhere',
     'benchmarks.runError.weave_unavailable',
     'benchmarks.runError.nothing_measured',
     'benchmarks.measurement.required_facts',

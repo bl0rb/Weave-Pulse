@@ -120,6 +120,7 @@ def test_scopes_and_tenant_isolation(admin_token):
     detail = client.get('/v1/golden-sets/service-de/3', headers=_headers(admin_token))
     assert detail.status_code == 200
     assert [case['query_id'] for case in detail.json()['cases']] == ['service-017', 'service-018']
+    assert detail.json()['created_at'].endswith('Z')
     assert client.get('/v1/golden-sets/service-de/3', headers=_headers(runner)).status_code == 403
     assert client.get('/v1/golden-sets', headers=_headers(runner)).status_code == 403
 

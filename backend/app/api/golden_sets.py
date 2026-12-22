@@ -1,5 +1,4 @@
 import hashlib
-from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, status
@@ -13,6 +12,7 @@ from app.api.events import error_response
 from app.core.auth import Principal, require_scope
 from app.core.db import get_db
 from app.models.models import GoldenSet, GoldenSetCase
+from app.services.access import utc_iso
 from app.services.eval_metrics import DEFAULT_K_VALUES
 from app.services.eval_pagination import InvalidCursor, decode_cursor, encode_cursor
 from app.services.event_validation import canonical_json
@@ -117,7 +117,7 @@ def golden_set_view(golden_set: GoldenSet, *, with_cases: bool, case_count: int 
         'k_values': golden_set.k_values,
         'content_hash': golden_set.content_hash,
         'case_count': len(golden_set.cases) if case_count is None else case_count,
-        'created_at': golden_set.created_at.isoformat() if isinstance(golden_set.created_at, datetime) else None,
+        'created_at': utc_iso(golden_set.created_at),
     }
     if with_cases:
         view['cases'] = [case_view(case) for case in golden_set.cases]

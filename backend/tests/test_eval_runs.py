@@ -148,7 +148,14 @@ def weave(monkeypatch, clock) -> FakeWeave:
     monkeypatch.setattr(
         settings,
         'weave_targets',
-        {INSTALLATION: {'base_url': 'https://weave.test', 'token_env': TOKEN_ENV, 'min_interval_ms': '0'}},
+        {
+            INSTALLATION: {
+                'tenant_id': 'demo',
+                'base_url': 'https://weave.test',
+                'token_env': TOKEN_ENV,
+                'min_interval_ms': '0',
+            }
+        },
     )
     monkeypatch.setenv(TOKEN_ENV, WEAVE_TOKEN)
     monkeypatch.setattr(eval_runner, 'transport', httpx.MockTransport(fake.handle))
@@ -965,10 +972,43 @@ def test_invalid_target_setting_fails_run(weave, token, monkeypatch, key, value)
     assert weave.requests == []
 
 
+@pytest.mark.parametrize('tenant', [{}, {'tenant_id': ' '}, {'tenant_id': True}])
+def test_weave_targets_setting_requires_a_tenant(monkeypatch, tenant):
+    from app.core.config import Settings
+
+    monkeypatch.setenv('PULSE_WEAVE_TARGETS', json.dumps({INSTALLATION: {'base_url': 'https://weave.test', **tenant}}))
+    with pytest.raises(ValueError, match='requires a tenant_id'):
+        Settings()
+
+
+def test_targets_of_other_tenants_cannot_be_used(weave, token, monkeypatch):
+    foreign = make_token(
+        ('eval:run', 'quality:admin'), tenant_id='other', installation_id=None, allowed_collections=('service',)
+    )
+    create_golden_set(foreign)
+    body = {'installation_id': INSTALLATION, 'bot_id': BOT, 'golden_set': 'service-de', 'version': 1}
+    response = client.post('/v1/eval/runs', json=body, headers=_headers(foreign))
+    assert (response.status_code, response.json()['code']) == (422, 'unknown_target')
+
+    create_golden_set(token)
+    run_id = start_run(token)
+    monkeypatch.setitem(settings.weave_targets[INSTALLATION], 'tenant_id', 'other')
+    run_worker()
+    assert get_run(token, run_id)['error'] == 'target_not_configured'
+    assert weave.requests == []
+
+
 def test_weave_targets_setting_accepts_json_booleans(monkeypatch):
     from app.core.config import Settings
 
-    targets = {INSTALLATION: {'base_url': 'https://weave.test', 'token_env': TOKEN_ENV, 'allow_unmarked': True}}
+    targets = {
+        INSTALLATION: {
+            'tenant_id': 'demo',
+            'base_url': 'https://weave.test',
+            'token_env': TOKEN_ENV,
+            'allow_unmarked': True,
+        }
+    }
     monkeypatch.setenv('PULSE_WEAVE_TARGETS', json.dumps(targets))
     assert Settings().weave_targets == targets
 
@@ -1022,7 +1062,7 @@ def test_chat_that_never_reached_weave_is_retried(weave, token, clock):
 
 def test_default_target_timeout_outlasts_weave_chat_timeout(weave):
     settings.weave_targets[INSTALLATION].pop('timeout_seconds', None)
-    assert eval_runner.resolve_target(INSTALLATION).timeout_seconds >= 900
+    assert eval_runner.resolve_target('demo', INSTALLATION).timeout_seconds >= 900
 
 
 def test_rate_limit_block_and_case_attempts_are_shared_through_the_database(weave, token, clock):

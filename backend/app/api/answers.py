@@ -4,7 +4,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import and_, or_, select
@@ -26,6 +26,7 @@ from app.services.access import (
     validate_filters,
     visible_answer_clauses,
 )
+from app.services.metrics import KNOWN_RATINGS, POSITIVE_RATINGS
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
 METADATA_SCAN_CHUNK = 200
 MAX_CURSOR_LENGTH = 200
+NEGATIVE_RATINGS = tuple(rating for rating in KNOWN_RATINGS if rating not in POSITIVE_RATINGS)
 
 
 def encode_cursor(answer: Answer) -> str:
@@ -85,6 +87,8 @@ def answer_summary(answer: Answer) -> dict[str, Any]:
 @router.get('/v1/answers')
 def list_answers(
     filters: AnswerFilters = Depends(answer_filter_params),
+    outcome: Literal['answered', 'clarify', 'no_context', 'refused', 'other'] | None = Query(None),
+    rating: Literal['helpful', 'wrong', 'outdated', 'negative'] | None = Query(None),
     cursor: str | None = Query(None, min_length=1, max_length=MAX_CURSOR_LENGTH),
     limit: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     principal: Principal = Depends(require_scope('answers:read')),
@@ -97,6 +101,10 @@ def list_answers(
         return error_response(exc.status_code, exc.code, exc.detail)
 
     query = select(Answer).where(*visible_answer_clauses(principal), *answer_filter_clauses(filters))
+    if outcome is not None:
+        query = query.where(Answer.outcome == outcome)
+    if rating is not None:
+        query = query.where(Answer.feedback_rating.in_(NEGATIVE_RATINGS if rating == 'negative' else (rating,)))
     needs_metadata = filters.metadata_key is not None
     if needs_metadata:
         query = query.options(selectinload(Answer.sources))

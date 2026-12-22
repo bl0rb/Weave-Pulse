@@ -1,0 +1,282 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { NextRequest } from 'next/server';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { GET as relayGet, POST as relayPost } from '@/app/api/pulse/[...path]/route';
+import { DELETE as logout, GET as session, POST as login } from '@/app/api/session/route';
+import { openSession, sealSession } from '@/server/session-cookie';
+import { SESSION_SECRET, TOKEN, jsonResponse, makeMe } from '@/test-stubs/fixtures';
+
+const RUN_ID = '3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f';
+const LOCAL = 'http://localhost:3090';
+const upstream = vi.fn<typeof fetch>();
+
+beforeEach(() => {
+  vi.stubEnv('PULSE_UI_SESSION_SECRET', SESSION_SECRET);
+  vi.stubEnv('PULSE_API_BASE_URL', 'http://pulse-api:8000/');
+  vi.stubEnv('PULSE_UI_BASE_URL', '');
+  upstream.mockReset();
+  vi.stubGlobal('fetch', upstream);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+function call(
+  method: string,
+  path: string,
+  { origin = LOCAL, body, headers = {}, signedIn = true }: {
+    origin?: string;
+    body?: unknown;
+    headers?: Record<string, string>;
+    signedIn?: boolean;
+  } = {},
+): NextRequest {
+  const url = new URL(path, origin);
+  const secure = url.protocol === 'https:';
+  const name = secure ? '__Host-pulse_session' : 'pulse_session';
+  return new NextRequest(url, {
+    method,
+    headers: {
+      host: url.host,
+      'x-forwarded-proto': url.protocol.slice(0, -1),
+      ...(method === 'GET' ? {} : { origin, 'content-type': 'application/json' }),
+      ...(signedIn ? { cookie: `${name}=${sealSession(TOKEN, Date.now() + 60_000)}` } : {}),
+      ...headers,
+    },
+    body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+  });
+}
+
+async function expectNoToken(response: Response): Promise<void> {
+  expect(await response.clone().text()).not.toContain(TOKEN);
+  expect(JSON.stringify([...response.headers])).not.toContain(TOKEN);
+}
+
+describe('login', () => {
+  it('validates the token upstream and stores it only in an encrypted cookie', async () => {
+    upstream.mockResolvedValue(jsonResponse(makeMe()));
+    const response = await login(call('POST', '/api/session', { body: { token: ` ${TOKEN} ` }, signedIn: false }));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect((await response.clone().json()).me.tenant_id).toBe('demo');
+    await expectNoToken(response);
+    const [url, init] = upstream.mock.calls[0];
+    expect(url).toBe('http://pulse-api:8000/v1/me');
+    expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${TOKEN}`);
+
+    const cookie = response.headers.get('set-cookie') ?? '';
+    expect(cookie).toMatch(/^pulse_session=/);
+    expect(cookie).toContain('HttpOnly');
+    expect(cookie).toMatch(/SameSite=strict/i);
+    expect(cookie).not.toContain('Secure');
+    expect(openSession(/^pulse_session=([^;]+)/.exec(cookie)?.[1])).toBe(TOKEN);
+  });
+
+  it('sets a Secure host-only cookie over HTTPS', async () => {
+    upstream.mockResolvedValue(jsonResponse(makeMe()));
+    const response = await login(
+      call('POST', '/api/session', { origin: 'https://pulse.example', body: { token: TOKEN }, signedIn: false }),
+    );
+    const cookie = response.headers.get('set-cookie') ?? '';
+    expect(cookie).toMatch(/^__Host-pulse_session=/);
+    expect(cookie).toContain('Secure');
+    expect(cookie).toContain('Path=/');
+    expect(cookie).not.toContain('Domain');
+  });
+
+  it('limits the cookie to the remaining token lifetime', async () => {
+    const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+    upstream.mockResolvedValue(jsonResponse(makeMe({ expires_at: expiresAt })));
+    const response = await login(call('POST', '/api/session', { body: { token: TOKEN }, signedIn: false }));
+    const maxAge = Number(/Max-Age=(\d+)/.exec(response.headers.get('set-cookie') ?? '')?.[1]);
+    expect(maxAge).toBeGreaterThan(3500);
+    expect(maxAge).toBeLessThanOrEqual(3600);
+  });
+
+  it.each([
+    [401, jsonResponse({ detail: 'Missing or invalid credential' }, 401), 'invalid_token'],
+    [403, jsonResponse(makeMe({ scopes: ['events:write'] })), 'no_view_scope'],
+    [503, jsonResponse({ detail: 'Storage', code: 'unavailable' }, 503), 'unavailable'],
+  ])('answers %i without a cookie', async (status, upstreamResponse, code) => {
+    upstream.mockResolvedValue(upstreamResponse);
+    const response = await login(call('POST', '/api/session', { body: { token: TOKEN }, signedIn: false }));
+    expect(response.status).toBe(status);
+    expect((await response.clone().json()).code).toBe(code);
+    expect(response.headers.get('set-cookie')).toBeNull();
+    await expectNoToken(response);
+  });
+
+  it('reports an unreachable API and refuses malformed tokens and plain HTTP on a remote host', async () => {
+    upstream.mockRejectedValue(new TypeError('fetch failed'));
+    const post = (options: Parameters<typeof call>[2]) => login(call('POST', '/api/session', { signedIn: false, ...options }));
+    expect((await post({ body: { token: TOKEN } })).status).toBe(502);
+    upstream.mockClear();
+    expect((await post({ body: { token: 'pulse_a\nb' } })).status).toBe(400);
+    expect((await post({ body: { token: 7 } })).status).toBe(400);
+    const remote = await post({ origin: 'http://pulse.example', body: { token: TOKEN } });
+    expect(await remote.json()).toMatchObject({ code: 'insecure_connection' });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe('login body limit', () => {
+  const send = (body: BodyInit, headers: Record<string, string> = {}) =>
+    login(
+      new NextRequest(`${LOCAL}/api/session`, {
+        method: 'POST',
+        headers: { host: 'localhost:3090', origin: LOCAL, 'content-type': 'application/json', ...headers },
+        body,
+        duplex: 'half',
+      }),
+    );
+
+  it('refuses a declared or streamed body above the limit without calling the API', async () => {
+    const oversized = JSON.stringify({ token: TOKEN, padding: 'x'.repeat(5000) });
+    expect((await send(oversized, { 'content-length': String(oversized.length) })).status).toBe(413);
+    let pulled = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(new Uint8Array(1024));
+      },
+    });
+    expect((await send(endless)).status).toBe(413);
+    expect(pulled).toBeLessThan(20);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('answers invalid JSON like an invalid token', async () => {
+    for (const body of ['{', 'null', '[]', '']) expect((await send(body)).status).toBe(400);
+  });
+});
+
+describe('session', () => {
+  it('reports the caller, or null when nobody is signed in', async () => {
+    upstream.mockResolvedValue(jsonResponse(makeMe()));
+    const active = await session(call('GET', '/api/session'));
+    expect((await active.clone().json()).me.scopes).toContain('answers:read');
+    await expectNoToken(active);
+    expect(await (await session(call('GET', '/api/session', { signedIn: false }))).json()).toEqual({ me: null });
+  });
+
+  it('clears the cookie of a revoked token and on logout', async () => {
+    upstream.mockResolvedValue(jsonResponse({ detail: 'invalid' }, 401));
+    const revoked = await session(call('GET', '/api/session'));
+    expect(await revoked.clone().json()).toEqual({ me: null });
+    expect(revoked.headers.get('set-cookie')).toMatch(/^pulse_session=;.*Max-Age=0/);
+    expect((await logout(call('DELETE', '/api/session'))).headers.get('set-cookie')).toMatch(/Max-Age=0/);
+  });
+});
+
+describe('relay', () => {
+  it('forwards allowed reads with the credential and relays only the JSON body', async () => {
+    upstream.mockResolvedValue(
+      new Response('{"items":[],"next_cursor":null}', {
+        headers: { 'Content-Type': 'application/json', 'X-Echo': `Bearer ${TOKEN}`, 'Set-Cookie': 'a=b' },
+      }),
+    );
+    const response = await relayGet(call('GET', '/api/pulse/answers?limit=5&from=2026-12-01T00%3A00%3A00Z'));
+    expect(response.status).toBe(200);
+    expect(upstream.mock.calls[0][0]).toBe('http://pulse-api:8000/v1/answers?limit=5&from=2026-12-01T00%3A00%3A00Z');
+    expect(new Headers(upstream.mock.calls[0][1]?.headers).get('authorization')).toBe(`Bearer ${TOKEN}`);
+    expect(response.headers.get('set-cookie')).toBeNull();
+    await expectNoToken(response);
+  });
+
+  it.each([
+    ['GET', '/api/pulse/events'],
+    ['POST', '/api/pulse/events'],
+    ['POST', '/api/pulse/logs'],
+    ['POST', '/api/pulse/answers'],
+    ['GET', '/api/pulse/answers/not-a-uuid'],
+    ['GET', '/api/pulse/golden-sets/a%2F..%2Fevents/1'],
+    ['GET', '/api/pulse/answers/'],
+    ['GET', `/api/pulse/eval/runs/${RUN_ID}/cancel`],
+  ])('does not relay %s %s', async (method, path) => {
+    const response = await (method === 'GET' ? relayGet : relayPost)(call(method, path));
+    expect(response.status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('forwards mutations with their body', async () => {
+    upstream.mockResolvedValue(jsonResponse({ run_id: RUN_ID, status: 'queued' }, 202));
+    const response = await relayPost(call('POST', '/api/pulse/eval/runs', { body: { bot_id: 'b' } }));
+    expect(response.status).toBe(202);
+    const init = upstream.mock.calls[0][1];
+    expect(init?.method).toBe('POST');
+    expect(Buffer.from(init?.body as ArrayBuffer).toString()).toBe('{"bot_id":"b"}');
+  });
+
+  it('requires a session and drops it when the token is no longer valid', async () => {
+    const anonymous = await relayGet(call('GET', '/api/pulse/me', { signedIn: false }));
+    expect(anonymous.status).toBe(401);
+    expect(upstream).not.toHaveBeenCalled();
+    upstream.mockResolvedValue(jsonResponse({ detail: 'Missing or invalid credential' }, 401));
+    const expired = await relayGet(call('GET', '/api/pulse/me'));
+    expect(await expired.clone().json()).toMatchObject({ code: 'session_expired' });
+    expect(expired.headers.get('set-cookie')).toMatch(/Max-Age=0/);
+  });
+
+  it('normalises upstream errors', async () => {
+    upstream.mockResolvedValue(jsonResponse({ detail: 'Scope answers:read required' }, 403));
+    expect(await (await relayGet(call('GET', '/api/pulse/answers'))).json()).toMatchObject({ code: 'scope_required' });
+    upstream.mockResolvedValue(jsonResponse({ detail: [{ loc: ['query', 'limit'], msg: 'too big' }] }, 422));
+    expect(await (await relayGet(call('GET', '/api/pulse/answers'))).json()).toEqual({
+      code: 'validation_error',
+      detail: 'limit: too big',
+    });
+    upstream.mockResolvedValue(new Response('<html>', { status: 200 }));
+    expect((await relayGet(call('GET', '/api/pulse/answers'))).status).toBe(502);
+  });
+
+  it('rejects oversized bodies before calling the API', async () => {
+    const response = await relayPost(
+      call('POST', '/api/pulse/golden-sets', { headers: { 'content-length': String(9 * 1024 * 1024) } }),
+    );
+    expect(response.status).toBe(413);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+});
+
+describe('cross-site protection', () => {
+  const MUTATIONS: Record<string, (headers: Record<string, string>) => Promise<Response>> = {
+    'POST session': (headers) => login(call('POST', '/api/session', { body: { token: TOKEN }, headers })),
+    'DELETE session': (headers) => logout(call('DELETE', '/api/session', { headers })),
+    'POST pulse/[...path]': (headers) =>
+      relayPost(call('POST', `/api/pulse/eval/runs/${RUN_ID}/cancel`, { headers })),
+  };
+
+  it('covers every mutating handler', () => {
+    const root = fileURLToPath(new URL('.', import.meta.url));
+    const handlers = readdirSync(root, { recursive: true, encoding: 'utf8' })
+      .filter((file) => file.endsWith('route.ts'))
+      .flatMap((file) =>
+        [...readFileSync(join(root, file), 'utf8').matchAll(/export async function (POST|PUT|PATCH|DELETE)\b/g)].map(
+          (match) => `${match[1]} ${file.replace(/\/route\.ts$/, '')}`,
+        ),
+      );
+    expect(handlers.sort()).toEqual(Object.keys(MUTATIONS).sort());
+  });
+
+  it.each(Object.entries(MUTATIONS))('guards %s', async (_, send) => {
+    expect((await send({ origin: 'https://evil.example' })).status).toBe(403);
+    expect((await send({ origin: 'null' })).status).toBe(403);
+    expect((await send({ 'content-type': 'text/plain' })).status).toBe(415);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('accepts the configured public origin and requires a browser signal without Origin', async () => {
+    vi.stubEnv('PULSE_UI_BASE_URL', 'https://pulse.example/ui');
+    const request = (headers: Record<string, string>) =>
+      logout(new NextRequest('http://internal:3000/api/session', { method: 'DELETE', headers: { host: 'internal:3000', 'content-type': 'application/json', ...headers } }));
+    expect((await request({ origin: 'https://pulse.example' })).status).toBe(200);
+    expect((await request({ 'sec-fetch-site': 'same-origin' })).status).toBe(200);
+    expect((await request({ 'sec-fetch-site': 'cross-site' })).status).toBe(403);
+    expect((await request({})).status).toBe(403);
+  });
+});

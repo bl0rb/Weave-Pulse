@@ -23,7 +23,7 @@ from app.services.eval_runner import (
     RUNNING,
     build_comparison,
     run_results,
-    target_configured,
+    target_available,
 )
 
 router = APIRouter()
@@ -128,7 +128,7 @@ def create_run(
 ):
     if not principal.can_read_installation(body.installation_id):
         return error_response(403, 'installation_forbidden', 'Credential is not valid for this installation')
-    if not target_configured(body.installation_id):
+    if not target_available(principal, body.installation_id):
         return error_response(422, 'unknown_target', 'No Weave target is configured for this installation')
     golden_set = find_golden_set(db, principal.tenant_id, body.golden_set, body.version)
     if golden_set is None:

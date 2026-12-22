@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import StrictBool
+from pydantic import StrictBool, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_SECRET_KEY = 'dev-only-insecure-secret-key-do-not-use-in-production'
@@ -40,6 +40,15 @@ class Settings(BaseSettings):
     job_max_attempts: int = 10
     job_retry_base_seconds: int = 5
     job_retry_max_seconds: int = 3600
+
+    @field_validator('weave_targets')
+    @classmethod
+    def require_target_tenant(cls, targets: dict[str, dict[str, str | bool]]) -> dict[str, dict[str, str | bool]]:
+        for installation_id, target in targets.items():
+            tenant_id = target.get('tenant_id')
+            if not isinstance(tenant_id, str) or not tenant_id.strip():
+                raise ValueError(f'Weave target {installation_id!r} requires a tenant_id')
+        return targets
 
 
 def insecure_secret_key_reason(config: Settings) -> str | None:

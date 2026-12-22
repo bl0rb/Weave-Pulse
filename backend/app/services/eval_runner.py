@@ -12,6 +12,7 @@ import httpx
 from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
+from app.core.auth import Principal
 from app.core.config import settings
 from app.models.models import EvalResult, EvalRun, EvalRunCollection, EvalTarget, GoldenSet, GoldenSetCase
 from app.services.eval_compare import DEFAULT_MIN_COVERAGE, compare_runs
@@ -108,8 +109,15 @@ def save_target_state(db: Session, installation_id: str, state: TargetState) -> 
     row.blocked_until = _moment(state.blocked_until) if state.blocked_until else None
 
 
-def target_configured(installation_id: str) -> bool:
-    return installation_id in settings.weave_targets
+def target_belongs_to_tenant(tenant_id: str, installation_id: str) -> bool:
+    target = settings.weave_targets.get(installation_id)
+    return target is not None and target.get('tenant_id') == tenant_id
+
+
+def target_available(principal: Principal, installation_id: str) -> bool:
+    return principal.can_read_installation(installation_id) and target_belongs_to_tenant(
+        principal.tenant_id, installation_id
+    )
 
 
 def _target_text(config: dict, key: str) -> str:
@@ -138,9 +146,9 @@ def _target_flag(config: dict, key: str) -> bool:
     return value
 
 
-def resolve_target(installation_id: str) -> Target:
+def resolve_target(tenant_id: str, installation_id: str) -> Target:
     config = settings.weave_targets.get(installation_id)
-    if not config:
+    if not config or not target_belongs_to_tenant(tenant_id, installation_id):
         raise TargetConfigError('target_not_configured')
     base_url = _target_text(config, 'base_url')
     if not base_url.startswith(('https://', 'http://')):
@@ -352,7 +360,7 @@ def _step(db: Session, run_id: uuid.UUID, state: TargetState) -> bool:
         db.commit()
         return True
     try:
-        target = resolve_target(run.installation_id)
+        target = resolve_target(run.tenant_id, run.installation_id)
     except TargetConfigError as exc:
         _finish(run, FAILED, now, exc.code)
         db.commit()

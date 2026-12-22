@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app.core.auth import SCOPES, issue_token
 from app.core.db import SessionLocal
 from app.models.models import ApiToken
+from app.services.demo_seed import seed_demo
 
 
 def run_create_token(
@@ -72,6 +73,40 @@ def run_list_tokens(*, tenant_id: str | None) -> int:
     return 0
 
 
+def run_seed_demo(
+    *,
+    tenant_id: str,
+    installation_id: str,
+    days: int,
+    answers_per_day: int,
+    random_seed: int,
+    process: bool,
+    golden_set: bool,
+) -> int:
+    if days < 1 or answers_per_day < 1:
+        print('error: --days and --answers-per-day must be at least 1', file=sys.stderr)
+        return 1
+    report = seed_demo(
+        SessionLocal,
+        tenant_id=tenant_id,
+        installation_id=installation_id,
+        days=days,
+        answers_per_day=answers_per_day,
+        random_seed=random_seed,
+        process=process,
+        golden_set=golden_set,
+    )
+    statuses = ', '.join(f'{status} {count}' for status, count in sorted(report.statuses.items())) or '-'
+    print(f'seeded {report.answers} answers in {report.events} events for {tenant_id}/{installation_id}: {statuses}')
+    if report.golden_set:
+        print(f'golden set {report.golden_set}')
+    if process:
+        print(f'processed {report.processed} jobs')
+    for rejection in report.rejected:
+        print(f'rejected {rejection}', file=sys.stderr)
+    return 1 if report.rejected else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='python -m app.cli')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -89,6 +124,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     listing = commands.add_parser('list-tokens')
     listing.add_argument('--tenant')
+
+    seed = commands.add_parser('seed-demo')
+    seed.add_argument('--tenant', default='demo')
+    seed.add_argument('--installation', default='weave-demo-01')
+    seed.add_argument('--days', type=int, default=60)
+    seed.add_argument('--answers-per-day', type=int, default=24)
+    seed.add_argument('--random-seed', type=int, default=7)
+    seed.add_argument('--skip-processing', action='store_true')
+    seed.add_argument('--skip-golden-set', action='store_true')
     return parser
 
 
@@ -105,6 +149,16 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == 'revoke-token':
         return run_revoke_token(token_id=args.id)
+    if args.command == 'seed-demo':
+        return run_seed_demo(
+            tenant_id=args.tenant,
+            installation_id=args.installation,
+            days=args.days,
+            answers_per_day=args.answers_per_day,
+            random_seed=args.random_seed,
+            process=not args.skip_processing,
+            golden_set=not args.skip_golden_set,
+        )
     return run_list_tokens(tenant_id=args.tenant)
 
 

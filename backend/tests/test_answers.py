@@ -96,6 +96,45 @@ def test_list_filters(writer_token):
     assert list_ids(token, installation_id=INSTALLATION, bot_id='other-bot') == [other_bot]
 
 
+def test_list_filters_by_outcome_and_rating(writer_token):
+    helpful, wrong, outdated, no_context, clarify, failed = (new_uuid() for _ in range(6))
+    hidden = new_uuid()
+    ingest(
+        writer_token,
+        completed_event(answer_id=helpful, occurred_at='2026-12-01T10:00:00Z'),
+        completed_event(answer_id=wrong, occurred_at='2026-12-02T10:00:00Z'),
+        completed_event(answer_id=outdated, occurred_at='2026-12-03T10:00:00Z'),
+        completed_event(answer_id=no_context, occurred_at='2026-12-04T10:00:00Z', outcome='no_context'),
+        completed_event(answer_id=clarify, occurred_at='2026-12-05T10:00:00Z', outcome='clarify'),
+        failed_event(answer_id=failed, occurred_at='2026-12-06T10:00:00Z'),
+        completed_event(answer_id=hidden, occurred_at='2026-12-07T10:00:00Z', outcome='no_context',
+                        collection_scope=('service', 'hr')),
+        feedback_event(helpful, rating='helpful', occurred_at='2026-12-08T10:00:00Z'),
+        feedback_event(wrong, rating='wrong', occurred_at='2026-12-08T10:00:00Z'),
+        feedback_event(outdated, rating='outdated', occurred_at='2026-12-08T10:00:00Z'),
+        feedback_event(no_context, rating='wrong', occurred_at='2026-12-08T10:00:00Z'),
+    )
+    token = reader()
+    assert list_ids(token, outcome='no_context') == [no_context]
+    assert list_ids(token, outcome='clarify') == [clarify]
+    assert list_ids(token, outcome='answered') == [outdated, wrong, helpful]
+    assert list_ids(token, rating='helpful') == [helpful]
+    assert list_ids(token, rating='wrong') == [no_context, wrong]
+    assert list_ids(token, rating='negative') == [no_context, outdated, wrong]
+    assert list_ids(token, outcome='answered', rating='negative') == [outdated, wrong]
+    assert list_ids(token, rating='negative', to='2026-12-03T00:00:00Z') == [wrong]
+
+    first = get(token, '/v1/answers', rating='negative', limit=2).json()
+    second = get(token, '/v1/answers', rating='negative', limit=2, cursor=first['next_cursor']).json()
+    assert [item['answer_id'] for item in first['items'] + second['items']] == [no_context, outdated, wrong]
+    assert second['next_cursor'] is None
+
+
+@pytest.mark.parametrize('params', [{'outcome': 'missing'}, {'rating': 'missing'}])
+def test_list_rejects_unknown_outcome_and_rating(params):
+    assert get(reader(), '/v1/answers', **params).status_code == 422
+
+
 def test_metadata_filter_scans_across_chunks(writer_token, monkeypatch):
     monkeypatch.setattr(answers_api, 'METADATA_SCAN_CHUNK', 2)
     matching = []

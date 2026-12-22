@@ -11,3 +11,4 @@
 backend/tests
 contracts/events/fixtures
 deploy
+frontend

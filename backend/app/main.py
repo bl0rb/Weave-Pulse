@@ -16,6 +16,7 @@ from app.api.eval import router as eval_router
 from app.api.events import error_response
 from app.api.events import router as events_router
 from app.api.golden_sets import router as golden_sets_router
+from app.api.me import router as me_router
 from app.api.otlp import router as otlp_router
 from app.core.config import insecure_secret_key_reason, settings
 from app.core.db import get_db
@@ -126,3 +127,4 @@ app.include_router(analytics_router)
 app.include_router(answers_router)
 app.include_router(golden_sets_router)
 app.include_router(eval_router)
+app.include_router(me_router)

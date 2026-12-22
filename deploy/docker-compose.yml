@@ -69,5 +69,24 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  pulse-frontend:
+    build:
+      context: ../frontend
+    image: weave-pulse-frontend:${PULSE_VERSION:-dev}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      PULSE_API_BASE_URL: http://pulse-api:8000
+      PULSE_UI_BASE_URL: ${PULSE_UI_BASE_URL:-}
+      PULSE_UI_SESSION_SECRET: ${PULSE_UI_SESSION_SECRET:?PULSE_UI_SESSION_SECRET is required}
+    ports:
+      - "${PULSE_UI_BIND:-127.0.0.1}:${PULSE_UI_PORT:-3090}:3000"
+    depends_on:
+      pulse-api:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   pulse-postgres:

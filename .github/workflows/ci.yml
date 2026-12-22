@@ -148,13 +148,13 @@ jobs:
       - name: Check release
         run: |
           kubectl exec deploy/weave-pulse-api -- python -m app.cli seed-demo --days 5 --answers-per-day 5
-          TOKEN=$(kubectl exec deploy/weave-pulse-api -- python -m app.cli create-token --label ci --tenant demo --scope analytics:read | sed -n 's/^token (shown once, store it now): //p')
+          TOKEN=$(kubectl exec deploy/weave-pulse-api -- python -m app.cli create-token --label ci --tenant demo --installation weave-demo-01 --collection service --collection billing --collection hr --collection it --scope analytics:read | sed -n 's/^token (shown once, store it now): //p')
           echo "::add-mask::$TOKEN"
           kubectl port-forward svc/weave-pulse-api 8090:8000 &
           kubectl port-forward svc/weave-pulse-frontend 3090:3000 &
           curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8090/health | tee health.json
           jq -e --arg version "$IMAGE_TAG" '.version == $version' health.json
-          curl -fsS -o /dev/null -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/v1/analytics/summary
+          curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/v1/analytics/summary | jq -e '.requests > 0'
           curl -fsS -o /dev/null --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3090/login
 
       - name: Show cluster state

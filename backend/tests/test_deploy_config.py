@@ -1,4 +1,8 @@
+import os
 import re
+import signal
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -34,3 +38,21 @@ def test_compose_builds_every_image_with_the_version_of_its_tag():
     for service in built.values():
         assert service['build']['args'] == {'PULSE_VERSION': '${PULSE_VERSION:-dev}'}
         assert service['image'].endswith(':${PULSE_VERSION:-dev}')
+
+
+def test_entrypoint_stops_on_sigterm_while_waiting_for_postgres():
+    env = os.environ | {
+        'PATH': f'{Path(sys.executable).parent}:{os.environ["PATH"]}',
+        'PULSE_DATABASE_URL': 'postgresql+psycopg://pulse:pulse@127.0.0.1:1/pulse',
+    }
+    process = subprocess.Popen(
+        ['sh', 'entrypoint.sh', 'true'], cwd=REPO_DIR / 'backend', env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True,
+    )
+    try:
+        assert process.stdout.readline().startswith('Waiting for postgres')
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=20) == 143
+    finally:
+        process.kill()
+        process.stdout.close()

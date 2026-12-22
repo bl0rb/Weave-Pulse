@@ -20,7 +20,7 @@
 {{- end -}}
 
 {{- define "weave-pulse.componentName" -}}
-{{- printf "%s-%s" (include "weave-pulse.fullname" .ctx) .component | trunc 63 | trimSuffix "-" -}}
+{{- printf "%s-%s" (include "weave-pulse.fullname" .ctx | trunc 54 | trimSuffix "-") .component -}}
 {{- end -}}
 
 {{- define "weave-pulse.labels" -}}
@@ -109,12 +109,12 @@ app.kubernetes.io/component: {{ .component }}
 {{- if .Values.secrets.existingSecret -}}
 {{- .Values.secrets.existingSecret -}}
 {{- else -}}
-{{- printf "%s-secrets" (include "weave-pulse.fullname" .) -}}
+{{- include "weave-pulse.componentName" (dict "ctx" . "component" "secrets") -}}
 {{- end -}}
 {{- end -}}
 
 {{- define "weave-pulse.cnpgClusterName" -}}
-{{- printf "%s-pg" (include "weave-pulse.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- printf "%s-pg" (include "weave-pulse.fullname" . | trunc 47 | trimSuffix "-") -}}
 {{- end -}}
 
 {{- define "weave-pulse.postgresHost" -}}
@@ -152,7 +152,7 @@ app.kubernetes.io/component: {{ .component }}
 {{- define "weave-pulse.postgresSslQuery" -}}
 {{- $mode := include "weave-pulse.postgresSslMode" . -}}
 {{- if include "weave-pulse.postgresCaEnabled" . -}}?sslmode={{ $mode }}&sslrootcert={{ include "weave-pulse.postgresCaFile" . }}
-{{- else if eq $mode "verify-full" -}}?sslmode=verify-full&sslrootcert=system
+{{- else if eq $mode "verify-full" -}}?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt
 {{- else if $mode -}}?sslmode={{ $mode }}
 {{- end -}}
 {{- end -}}
@@ -391,9 +391,12 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
 {{- define "weave-pulse.requireDatabaseNames" -}}
+{{- $external := eq .Values.postgresql.mode "external" -}}
+{{- $pattern := ternary "^[A-Za-z0-9_][A-Za-z0-9._~-]{0,62}$" "^[a-z_][a-z0-9_]{0,62}$" $external -}}
+{{- $allowed := ternary "Buchstaben, Ziffern und . _ ~ -" "Kleinbuchstaben, Ziffern und Unterstriche, nicht mit einer Ziffer beginnend" $external -}}
 {{- range $key := list "database" "user" -}}
-{{- if not (regexMatch "^[a-z_][a-z0-9_]{0,62}$" (toString (get $.Values.postgresql $key))) -}}
-{{- fail (printf "postgresql.%s: erlaubt sind Kleinbuchstaben, Ziffern und Unterstriche, nicht mit einer Ziffer beginnend." $key) -}}
+{{- if not (regexMatch $pattern (toString (get $.Values.postgresql $key))) -}}
+{{- fail (printf "postgresql.%s: erlaubt sind %s." $key $allowed) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -489,6 +492,7 @@ lifecycle:
 {{- include "weave-pulse.requirePostgresMode" . -}}
 {{- include "weave-pulse.requireDatabaseNames" . -}}
 {{- include "weave-pulse.requireSecrets" . -}}
+{{- $_ := include "weave-pulse.targetTokenNames" . -}}
 {{- include "weave-pulse.requireDbBudget" . -}}
 {{- include "weave-pulse.requireDrain" . -}}
 {{- include "weave-pulse.requireResources" . -}}

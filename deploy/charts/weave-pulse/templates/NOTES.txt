@@ -1,5 +1,6 @@
 {{- $ns := .Release.Namespace }}
-{{- $fn := include "weave-pulse.fullname" . -}}
+{{- $api := include "weave-pulse.componentName" (dict "ctx" . "component" "api") }}
+{{- $frontend := include "weave-pulse.componentName" (dict "ctx" . "component" "frontend") -}}
 Weave Pulse {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns }}.
 
 1. Pods
@@ -17,7 +18,7 @@ Weave Pulse {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace 
    PULSE_POSTGRES_PASSWORD ist Teil einer URL: nur A-Z, a-z, 0-9 und . _ ~ -
 {{- end }}
 {{- else }}
-   Das Secret {{ $fn }}-secrets stammt aus secrets.values. Diese Werte stehen im
+   Das Secret {{ include "weave-pulse.secretName" . }} stammt aus secrets.values. Diese Werte stehen im
    Klartext in der Helm-Release-Historie. Fuer den Produktivbetrieb:
 
      --set secrets.create=false --set secrets.existingSecret=<name>
@@ -26,10 +27,10 @@ Weave Pulse {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace 
 
 3. Zugangstoken anlegen
 
-     kubectl -n {{ $ns }} exec deploy/{{ $fn }}-api -- python -m app.cli create-token --help
+     kubectl -n {{ $ns }} exec deploy/{{ $api }} -- python -m app.cli create-token --help
 
    Weave sendet seine Ereignisse an
-   http://{{ $fn }}-api.{{ $ns }}.svc:{{ .Values.api.service.port }}
+   http://{{ $api }}.{{ $ns }}.svc:{{ .Values.api.service.port }}
 {{- end }}
 
 4. Oberflaeche
@@ -40,7 +41,7 @@ Weave Pulse {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace 
 
    Die Anmeldung funktioniert ausserhalb von localhost nur ueber HTTPS.
 {{- else if .Values.frontend.enabled }}
-     kubectl -n {{ $ns }} port-forward svc/{{ $fn }}-frontend 3090:{{ .Values.frontend.service.port }}
+     kubectl -n {{ $ns }} port-forward svc/{{ $frontend }} 3090:{{ .Values.frontend.service.port }}
 
    Danach http://localhost:3090 oeffnen.
 {{- end }}

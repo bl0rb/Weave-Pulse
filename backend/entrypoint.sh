@@ -25,6 +25,7 @@ PY
 if [ -n "$db_target" ]; then
   db_host=$(echo "$db_target" | cut -d' ' -f1)
   db_port=$(echo "$db_target" | cut -d' ' -f2)
+  trap 'exit 143' TERM INT
   echo "Waiting for postgres at $db_host:$db_port..."
   until python - "$db_host" "$db_port" <<'PY'
 import sys, socket
@@ -40,6 +41,7 @@ PY
   do
     sleep 1
   done
+  trap - TERM INT
   echo "Postgres is ready."
 fi
 

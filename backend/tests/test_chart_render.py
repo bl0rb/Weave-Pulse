@@ -35,8 +35,9 @@ def _merge(*layers: dict) -> dict:
     merged: dict = {}
     for layer in layers:
         for key, value in layer.items():
-            both = isinstance(value, dict) and isinstance(merged.get(key), dict)
-            merged[key] = _merge(merged[key], value) if both else value
+            current = merged.get(key)
+            nested = isinstance(value, dict)
+            merged[key] = _merge(current if isinstance(current, dict) else {}, value) if nested else value
     return merged
 
 
@@ -229,10 +230,16 @@ def test_external_database_is_reached_over_verified_tls():
     assert ('Deployment', f'{NAME}-postgres') not in docs
     assert not [name for kind, name in docs if kind == 'NetworkPolicy']
     assert _values(docs, 'api')['PULSE_DATABASE_URL'].endswith(
-        '@db.example:5432/pulse?sslmode=verify-full&sslrootcert=system'
+        '@db.example:5432/pulse?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt'
     )
     assert 'postgresql.external.host' in _failure({'postgresql': {'mode': 'external'}})
     assert 'sslMode' in _failure(_merge(EXTERNAL, {'postgresql': {'external': {'sslMode': 'disable'}}}))
+
+
+def test_external_database_and_user_may_contain_hyphens():
+    docs = _render(_merge(EXTERNAL, {'postgresql': {'database': 'weave-pulse', 'user': 'pulse-app'}}))
+    url = _values(docs, 'api')['PULSE_DATABASE_URL']
+    assert url.startswith('postgresql+psycopg://pulse-app:$(PULSE_POSTGRES_PASSWORD)@db.example:5432/weave-pulse?')
 
 
 def test_private_ca_is_mounted_where_the_url_points():
@@ -303,7 +310,9 @@ def test_ingress_publishes_only_the_public_paths():
     ({'autoscaling': {'api': {'enabled': True}}, 'api': {'resources': {'requests': {'cpu': None}}}}, 'requests.cpu'),
     ({'api': {'preStopSleepSeconds': 60}}, 'preStopSleepSeconds'),
     ({'postgresql': {'mode': 'other'}}, 'postgresql.mode'),
-    ({'postgresql': {'user': 'pulse user'}}, 'postgresql.user'),
+    ({'postgresql': {'user': 'pulse-app'}}, 'postgresql.user'),
+    (_merge(EXTERNAL, {'postgresql': {'user': 'pulse@app'}}), 'postgresql.user'),
+    ({'worker': {'enabled': False}, 'weaveTargets': {'main': {'base_url': 'https://w'}}}, 'weaveTargets.main.tenant'),
 ])
 def test_configurations_that_cannot_work_fail(layer, expected):
     assert expected in _failure(layer)
@@ -324,3 +333,16 @@ def test_other_release_names_stay_consistent():
     assert ('Service', 'quality-weave-pulse-api') in docs
     env = docs['Deployment', 'quality-weave-pulse-frontend']['spec']['template']['spec']['containers'][0]['env']
     assert {'name': 'PULSE_API_BASE_URL', 'value': 'http://quality-weave-pulse-api:8000'} in env
+
+
+@pytest.mark.parametrize('length', [36, 49, 50, 53])
+@pytest.mark.parametrize('mode', ['bundled', 'cnpg'])
+def test_long_release_names_stay_distinct_and_valid(length, mode):
+    public = {key: {'enabled': True, 'hosts': [{'host': f'{key}.example'}]} for key in ('api', 'frontend')}
+    layer = _merge(CREATED_SECRETS, {'postgresql': {'mode': mode}, 'ingress': public})
+    if mode == 'cnpg':
+        layer['secrets']['values'].pop('PULSE_POSTGRES_PASSWORD')
+    docs = _render(layer, existing_secret=False, release='r' * length)
+    assert max(len(name) for _, name in docs) <= 63
+    assert len([name for kind, name in docs if kind == 'Deployment']) == (4 if mode == 'bundled' else 3)
+    assert all(len(name) <= 50 for kind, name in docs if kind == 'Cluster')

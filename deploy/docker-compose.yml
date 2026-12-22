@@ -33,6 +33,8 @@ services:
     build:
       context: ..
       dockerfile: backend/Dockerfile
+      args:
+        PULSE_VERSION: ${PULSE_VERSION:-dev}
     image: weave-pulse:${PULSE_VERSION:-dev}
     security_opt:
       - no-new-privileges:true
@@ -74,6 +76,8 @@ services:
   pulse-frontend:
     build:
       context: ../frontend
+      args:
+        PULSE_VERSION: ${PULSE_VERSION:-dev}
     image: weave-pulse-frontend:${PULSE_VERSION:-dev}
     security_opt:
       - no-new-privileges:true

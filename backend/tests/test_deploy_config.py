@@ -25,3 +25,12 @@ def test_operator_limits_are_configurable_with_the_built_in_default(name):
     for service in ('pulse-api', 'pulse-worker'):
         value = re.fullmatch(rf'\$\{{{variable}:-(.+)\}}', services[service]['environment'][variable])
         assert value and float(value[1]) == default
+
+
+def test_compose_builds_every_image_with_the_version_of_its_tag():
+    services = yaml.safe_load((REPO_DIR / 'deploy/docker-compose.yml').read_text())['services']
+    built = {name: service for name, service in services.items() if 'build' in service}
+    assert set(built) == {'pulse-api', 'pulse-frontend'}
+    for service in built.values():
+        assert service['build']['args'] == {'PULSE_VERSION': '${PULSE_VERSION:-dev}'}
+        assert service['image'].endswith(':${PULSE_VERSION:-dev}')

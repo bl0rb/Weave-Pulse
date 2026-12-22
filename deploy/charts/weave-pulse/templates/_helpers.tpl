@@ -371,7 +371,8 @@ app.kubernetes.io/component: {{ .component }}
 {{- if .Values.frontend.enabled -}}
 {{- $names = append $names "PULSE_UI_SESSION_SECRET" -}}
 {{- end -}}
-{{- if ne .Values.postgresql.mode "cnpg" -}}
+{{- $backend := or .Values.api.enabled .Values.worker.enabled -}}
+{{- if or (eq .Values.postgresql.mode "bundled") (and $backend (eq .Values.postgresql.mode "external")) -}}
 {{- $names = append $names "PULSE_POSTGRES_PASSWORD" -}}
 {{- end -}}
 {{- if .Values.worker.enabled -}}
@@ -429,6 +430,9 @@ app.kubernetes.io/component: {{ .component }}
 {{- if $w.enabled -}}
 {{- $auto := get $v.autoscaling $key -}}
 {{- $replicas := ternary $auto.maxReplicas $w.replicas $auto.enabled | int -}}
+{{- if eq $key "api" -}}
+{{- $replicas = add $replicas (div (add $replicas 3) 4) -}}
+{{- end -}}
 {{- $connections := mul $replicas (add $w.dbPool.size $w.dbPool.maxOverflow) -}}
 {{- if and (eq $key "worker") (or $auto.enabled (ne $w.strategyType "Recreate")) -}}
 {{- $connections = mul 2 $connections -}}
@@ -437,7 +441,7 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 {{- end -}}
 {{- if gt $total (int $v.postgresql.maxConnections) -}}
-{{- fail (printf "Verbindungsbudget ueberschritten: postgresql.reservedConnections plus maximale Replikenzahl x dbPool (size + maxOverflow) von api und worker ergibt %d, postgresql.maxConnections erlaubt %d." (int $total) (int $v.postgresql.maxConnections)) -}}
+{{- fail (printf "Verbindungsbudget ueberschritten: postgresql.reservedConnections plus maximale Replikenzahl (samt zusaetzlicher Pods beim Rollout) x dbPool (size + maxOverflow) von api und worker ergibt %d, postgresql.maxConnections erlaubt %d." (int $total) (int $v.postgresql.maxConnections)) -}}
 {{- end -}}
 {{- end -}}
 

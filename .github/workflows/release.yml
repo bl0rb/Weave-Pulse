@@ -39,7 +39,9 @@ jobs:
           else
             VERSION="${GITHUB_REF_NAME#v}"
           fi
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+          N='(0|[1-9][0-9]*)'
+          P='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          if ! [[ "$VERSION" =~ ^$N\.$N\.$N(-$P(\.$P)*)?$ ]]; then
             echo "::error::'${VERSION}' is not a semver version (expected 1.2.3 or 1.2.3-rc.1)"
             exit 1
           fi
@@ -193,7 +195,7 @@ jobs:
 
   chart:
     name: Helm chart
-    needs: [version, ci]
+    needs: [version, manifests]
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -237,7 +239,7 @@ jobs:
 
   release:
     name: GitHub release
-    needs: [version, manifests, chart]
+    needs: [version, chart]
     runs-on: ubuntu-26.04
     permissions:
       contents: write

@@ -9,7 +9,7 @@ metadata:
   name: {{ $name }}
   labels:
     {{- include "weave-pulse.labels" (dict "ctx" $ "component" "postgres") | nindent 4 }}
-  {{- $ann := include "weave-pulse.annotations" (dict "ctx" $) }}
+  {{- $ann := include "weave-pulse.annotations" (dict "ctx" $ "extra" (dict "helm.sh/resource-policy" "keep")) }}
   {{- with $ann }}
   annotations:
     {{- . | nindent 4 }}

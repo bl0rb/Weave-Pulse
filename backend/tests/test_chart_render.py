@@ -103,6 +103,10 @@ def test_selectors_and_services_match_their_pods():
     for (kind, name), doc in docs.items():
         if kind == 'Deployment':
             labels = doc['spec']['template']['metadata']['labels']
+            assert doc['spec']['selector']['matchLabels'] == {
+                'app.kubernetes.io/name': NAME, 'app.kubernetes.io/instance': NAME,
+                'app.kubernetes.io/component': name.removeprefix(f'{NAME}-'),
+            }
             assert doc['spec']['selector']['matchLabels'].items() <= labels.items()
             if ('Service', name) in docs:
                 service = docs['Service', name]['spec']
@@ -122,6 +126,21 @@ def test_every_pod_runs_unprivileged_without_an_api_token():
         }
 
 
+def test_ports_and_probes_match_what_the_images_serve():
+    docs = _render()
+    for component, port, path in (('api', 8000, '/health'), ('frontend', 3000, '/login')):
+        container = _pod(docs, component)['containers'][0]
+        assert container['ports'] == [{'name': 'http', 'containerPort': port, 'protocol': 'TCP'}]
+        for probe in ('livenessProbe', 'readinessProbe'):
+            assert container[probe]['httpGet'] == {'path': path, 'port': 'http'}
+    assert _pod(docs, 'worker')['containers'][0]['args'] == ['python', '-m', 'app.worker']
+
+
+def test_database_volume_outlives_the_release():
+    claim = _render()['PersistentVolumeClaim', f'{NAME}-postgres']
+    assert claim['metadata']['annotations'] == {'helm.sh/resource-policy': 'keep'}
+
+
 def test_password_is_declared_before_the_url_that_expands_it():
     docs = _render()
     for component in ('api', 'worker'):
@@ -138,6 +157,10 @@ def test_each_secret_reaches_only_the_pods_that_need_it():
         component: {_ref(entry)['key'] for entry in _env(docs, component).values() if 'valueFrom' in entry}
         for component in ('api', 'worker', 'frontend', 'postgres')
     }
+    sources = {
+        _ref(entry)['name'] for component in refs for entry in _env(docs, component).values() if 'valueFrom' in entry
+    }
+    assert sources == {'platform'}
     assert refs == {
         'api': {'PULSE_SECRET_KEY', 'PULSE_POSTGRES_PASSWORD'},
         'worker': {'PULSE_SECRET_KEY', 'PULSE_POSTGRES_PASSWORD', 'WEAVE_TOKEN'},
@@ -283,6 +306,8 @@ def test_only_api_and_worker_reach_the_bundled_database():
         peer['podSelector']['matchLabels']['app.kubernetes.io/component'] for peer in policy['ingress'][0]['from']
     }
     assert callers == {'api', 'worker'}
+    assert policy['podSelector'] == docs['Deployment', f'{NAME}-postgres']['spec']['selector']
+    assert policy['ingress'][0]['ports'] == [{'port': 'postgres', 'protocol': 'TCP'}]
     assert policy['policyTypes'] == ['Ingress']
 
 
@@ -307,6 +332,7 @@ def test_ingress_publishes_only_the_public_paths():
     ({'ingress': {key: {'enabled': True, 'hosts': [{'host': 'same.example'}]} for key in ('api', 'frontend')}}, 'same'),
     ({'api': {'enabled': False}}, 'internalUrls.api'),
     ({'autoscaling': {'api': {'enabled': True, 'maxReplicas': 9}}}, 'Verbindungsbudget'),
+    ({'api': {'replicas': 5}}, 'Verbindungsbudget'),
     ({'autoscaling': {'api': {'enabled': True}}, 'api': {'resources': {'requests': {'cpu': None}}}}, 'requests.cpu'),
     ({'api': {'preStopSleepSeconds': 60}}, 'preStopSleepSeconds'),
     ({'postgresql': {'mode': 'other'}}, 'postgresql.mode'),
@@ -326,6 +352,17 @@ def test_autoscaling_owns_the_replicas_and_adds_a_disruption_budget():
         assert docs['HorizontalPodAutoscaler', name]['spec']['scaleTargetRef']['name'] == name
         selector = docs['PodDisruptionBudget', name]['spec']['selector']['matchLabels']
         assert selector == docs['Deployment', name]['spec']['selector']['matchLabels']
+
+
+def test_frontend_alone_needs_no_database():
+    disabled = {'api': {'enabled': False}, 'worker': {'enabled': False}}
+    layer = _merge(CREATED_SECRETS, disabled, {
+        'postgresql': {'mode': 'external'}, 'internalUrls': {'api': 'https://pulse-api.example'},
+    })
+    layer['secrets']['values'] = {'PULSE_UI_SESSION_SECRET': SECRET_B}
+    docs = _render(layer, existing_secret=False)
+    assert {name for kind, name in docs if kind == 'Deployment'} == {f'{NAME}-frontend'}
+    assert _values(docs, 'frontend')['PULSE_API_BASE_URL'] == 'https://pulse-api.example'
 
 
 def test_other_release_names_stay_consistent():

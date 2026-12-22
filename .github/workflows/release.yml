@@ -281,6 +281,7 @@ jobs:
             echo "  --set-string secrets.values.PULSE_POSTGRES_PASSWORD=\"\$(openssl rand -hex 32)\""
             echo '```'
           } > notes.md
-          ARGS=(--title "$TAG" --notes-file notes.md --target "$GITHUB_SHA")
+          ARGS=(--title "$TAG" --notes-file notes.md)
+          [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && ARGS+=(--target "$GITHUB_SHA")
           [ "$PRERELEASE" = "true" ] && ARGS+=(--prerelease)
           gh release create "$TAG" "${ARGS[@]}"

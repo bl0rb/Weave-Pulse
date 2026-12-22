@@ -97,6 +97,7 @@ def _unassigned_feedback(
         FeedbackHistory.tenant_id == principal.tenant_id,
         FeedbackHistory.installation_id == installation_id,
         FeedbackHistory.state.in_(UNASSIGNED_FEEDBACK_STATES),
+        FeedbackHistory.purpose == 'production',
     )
     if filters.from_ is not None:
         query = query.where(FeedbackHistory.occurred_at >= filters.from_)

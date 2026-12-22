@@ -1,12 +1,12 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.services.metrics import bucket_end, bucket_start, complete_suppression, distribution
-from app.services.projection import mark_benchmark_answers
+from app.services.projection import mark_benchmark_answers, orphan_pending_feedback
 from tests.conftest import (
     INSTALLATION,
     TENANT,
@@ -428,6 +428,20 @@ def test_unassigned_feedback_is_shown_to_admins_only(writer_token, no_suppressio
     assert summary_ok(reader())['data_gaps'] == {'feedback_unassigned': {'pending': None, 'orphaned': None}}
     admin = reader(scopes=('analytics:read', 'quality:admin'))
     assert summary_ok(admin)['data_gaps'] == {'feedback_unassigned': {'pending': 1, 'orphaned': 0}}
+
+
+def test_unassigned_benchmark_feedback_is_not_a_production_data_gap(writer_token, no_suppression):
+    benchmark = feedback_event(new_uuid(), occurred_at='2026-12-01T12:00:00Z')
+    benchmark.update(purpose='benchmark', run_id='run-1', query_id='service-017')
+    ingest(writer_token, benchmark, feedback_event(new_uuid(), occurred_at='2026-12-01T12:05:00Z'))
+    admin = reader(scopes=('analytics:read', 'quality:admin'))
+    assert summary_ok(admin)['data_gaps'] == {'feedback_unassigned': {'pending': 1, 'orphaned': 0}}
+
+    later = datetime.now(timezone.utc) + timedelta(hours=settings.pending_feedback_ttl_hours, minutes=1)
+    with SessionLocal() as db:
+        assert orphan_pending_feedback(db, later) == 2
+        db.commit()
+    assert summary_ok(admin)['data_gaps'] == {'feedback_unassigned': {'pending': 0, 'orphaned': 1}}
 
 
 def test_bucket_boundaries():

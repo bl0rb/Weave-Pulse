@@ -155,7 +155,8 @@ def _project_terminal(
         profile=envelope['profile'],
         run_id=envelope.get('run_id'),
         query_id=envelope.get('query_id'),
-        is_benchmark=_is_benchmark_answer(db, inbox.tenant_id, inbox.installation_id, inbox.answer_id),
+        is_benchmark=envelope['purpose'] == 'benchmark'
+        or _is_benchmark_answer(db, inbox.tenant_id, inbox.installation_id, inbox.answer_id),
         trace_id=envelope.get('trace_id'),
         collection_scope=list(envelope['collection_scope']),
         channel=data['channel'],
@@ -251,6 +252,7 @@ def _project_feedback(
         occurred_at=inbox.occurred_at,
         received_at=inbox.received_at,
         state=FEEDBACK_ATTACHED if answer is not None else FEEDBACK_PENDING,
+        purpose=envelope['purpose'],
     )
     db.add(row)
     if answer is not None:

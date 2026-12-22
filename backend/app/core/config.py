@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from pydantic import StrictBool
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_SECRET_KEY = 'dev-only-insecure-secret-key-do-not-use-in-production'
@@ -32,7 +33,7 @@ class Settings(BaseSettings):
     content_retention_days: int = 30
     pending_feedback_ttl_hours: int = 168
     min_group_size: int = 5
-    weave_targets: dict[str, dict[str, str]] = {}
+    weave_targets: dict[str, dict[str, str | StrictBool]] = {}
 
     worker_poll_interval_seconds: float = 2.0
     worker_batch_size: int = 100

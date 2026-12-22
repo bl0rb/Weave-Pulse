@@ -8,6 +8,9 @@ import httpx
 
 RUN_ID_HEADER = 'X-Weave-Run-Id'
 QUERY_ID_HEADER = 'X-Weave-Query-Id'
+PURPOSE_HEADER = 'X-Weave-Purpose'
+BENCHMARK_PURPOSE = 'benchmark'
+BENCHMARK_NOT_ALLOWED = 'benchmark_not_allowed'
 OUTCOMES = frozenset({'answered', 'clarify', 'no_context', 'refused', 'other'})
 DEFAULT_TIMEOUT_SECONDS = 900.0
 UNSENT_TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -16,6 +19,7 @@ INDETERMINATE_STATUS_CODES = (500, 504)
 
 class WeaveError(Exception):
     code = 'weave_error'
+    purpose: str | None = None
 
     def __init__(self, detail: str = '') -> None:
         super().__init__(detail or self.code)
@@ -51,6 +55,10 @@ class WeaveRejected(WeaveError):
 
 class WeaveInvalidResponse(WeaveError):
     code = 'weave_invalid_response'
+
+
+class WeaveBenchmarkUnsupported(WeaveError):
+    code = 'benchmark_unsupported'
 
 
 class WeaveIndeterminate(WeaveError):
@@ -99,6 +107,7 @@ class SearchMeasurement:
     hits: list[dict]
     latency_ms: int
     versions: dict = field(default_factory=dict)
+    purpose: str | None = None
 
 
 @dataclass
@@ -108,6 +117,12 @@ class ChatMeasurement:
     context: list[dict] | None
     latency_ms: int
     versions: dict = field(default_factory=dict)
+    purpose: str | None = None
+
+
+def response_purpose(response: httpx.Response) -> str | None:
+    value = (response.headers.get(PURPOSE_HEADER) or '').strip().lower()
+    return value or None
 
 
 def search_hits(body: dict) -> list[dict]:
@@ -172,6 +187,14 @@ def chat_versions(trace: dict) -> dict:
     }
 
 
+def _error_detail(response: httpx.Response) -> object:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get('detail') if isinstance(body, dict) else None
+
+
 def _answer_id(value: object) -> uuid.UUID | None:
     if not isinstance(value, str):
         return None
@@ -209,7 +232,7 @@ class WeaveClient:
 
     def _post(
         self, path: str, payload: dict, run_id: uuid.UUID, query_id: str, *, retry_safe: bool = True
-    ) -> tuple[dict, int]:
+    ) -> tuple[dict, int, str | None]:
         headers = {RUN_ID_HEADER: str(run_id), QUERY_ID_HEADER: query_id}
         started = time.monotonic()
         try:
@@ -220,11 +243,23 @@ class WeaveClient:
                 raise WeaveIndeterminate('timeout' if timeout else 'transport_error', type(exc).__name__) from exc
             raise WeaveUnavailable('timeout' if timeout else type(exc).__name__) from exc
         latency_ms = int((time.monotonic() - started) * 1000)
+        purpose = response_purpose(response)
+        try:
+            body = self._body(response, retry_safe)
+        except WeaveError as exc:
+            exc.purpose = purpose
+            raise
+        return body, latency_ms, purpose
+
+    @staticmethod
+    def _body(response: httpx.Response, retry_safe: bool) -> dict:
         status_code = response.status_code
         if not retry_safe and status_code in INDETERMINATE_STATUS_CODES:
             raise WeaveIndeterminate(f'server_error:{status_code}', f'HTTP {status_code}')
         if status_code == 429:
             raise WeaveRateLimited('HTTP 429', parse_retry_after(response.headers.get('retry-after')))
+        if status_code == 403 and _error_detail(response) == BENCHMARK_NOT_ALLOWED:
+            raise WeaveBenchmarkUnsupported(BENCHMARK_NOT_ALLOWED)
         if status_code in (401, 403):
             raise WeaveAuthFailed(f'HTTP {status_code}')
         if status_code == 408 or status_code >= 500:
@@ -237,20 +272,29 @@ class WeaveClient:
             raise WeaveInvalidResponse('response is not JSON') from exc
         if not isinstance(body, dict):
             raise WeaveInvalidResponse('response is not an object')
-        return body, latency_ms
+        return body
 
     def search(self, question: str, *, top_k: int, run_id: uuid.UUID, query_id: str) -> SearchMeasurement:
-        body, latency_ms = self._post('/v1/search', {'query': question, 'top_k': top_k}, run_id, query_id)
+        body, latency_ms, purpose = self._post(
+            '/v1/search', {'query': question, 'top_k': top_k}, run_id, query_id
+        )
+        try:
+            hits = search_hits(body)
+        except WeaveInvalidResponse as exc:
+            exc.purpose = purpose
+            raise
         trace = _dict(body.get('trace'))
         versions = {
             'search_index_version': _text(trace.get('index_version')),
             'search_api_version': _version(body.get('api_version')),
         }
-        return SearchMeasurement(hits=search_hits(body), latency_ms=latency_ms, versions=versions)
+        return SearchMeasurement(hits=hits, latency_ms=latency_ms, versions=versions, purpose=purpose)
 
-    def chat(self, question: str, *, bot_id: str, run_id: uuid.UUID, query_id: str) -> ChatMeasurement:
-        body, latency_ms = self._post(
-            '/v1/chat', {'bot_id': bot_id, 'message': question}, run_id, query_id, retry_safe=False
+    def chat(
+        self, question: str, *, bot_id: str, run_id: uuid.UUID, query_id: str, retry_safe: bool = False
+    ) -> ChatMeasurement:
+        body, latency_ms, purpose = self._post(
+            '/v1/chat', {'bot_id': bot_id, 'message': question}, run_id, query_id, retry_safe=retry_safe
         )
         trace = _dict(body.get('trace'))
         outcome = trace.get('outcome')
@@ -260,4 +304,5 @@ class WeaveClient:
             context=chat_context(trace),
             latency_ms=latency_ms,
             versions=chat_versions(trace),
+            purpose=purpose,
         )

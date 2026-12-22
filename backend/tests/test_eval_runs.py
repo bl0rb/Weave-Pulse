@@ -9,7 +9,7 @@ from app.core.config import settings
 from app.core.db import SessionLocal
 from app.models.models import Answer, EvalResult, EvalRun, EvalTarget
 from app.services import eval_runner
-from app.services.weave_client import chat_context
+from app.services.weave_client import PURPOSE_HEADER, chat_context
 from app.services.eval_runner import (
     MAX_CASE_RETRIES,
     TargetState,
@@ -46,6 +46,9 @@ class FakeWeave:
         self.collection = 'service'
         self.without_retrieval: set[str] = set()
         self.errors: list[Exception] = []
+        self.purpose: str | None = 'benchmark'
+        self.unmarked_questions: set[str] = set()
+        self.chat_failures: list[httpx.Response] = []
 
     def set_case(self, question: str, lineages: list, *, outcome: str | None = 'answered') -> None:
         self.chat_context[question] = lineages
@@ -61,15 +64,23 @@ class FakeWeave:
                 raise error
         if self.scripted:
             return self.scripted.pop(0)
+        if request.url.path == '/v1/chat' and self.chat_failures:
+            return self.chat_failures.pop(0)
         question = body.get('query') or body.get('message')
         override = self.overrides.get((request.url.path, question))
         if override is not None:
             return override
+        headers = self.purpose_headers(question)
         if request.url.path == '/v1/search':
-            return httpx.Response(200, json=self._search(question, body['top_k']))
+            return httpx.Response(200, json=self._search(question, body['top_k']), headers=headers)
         if request.url.path == '/v1/chat':
-            return httpx.Response(200, json=self._chat(question, body['bot_id']))
+            return httpx.Response(200, json=self._chat(question, body['bot_id']), headers=headers)
         return httpx.Response(404, json={'detail': 'not found'})
+
+    def purpose_headers(self, question: str | None = None) -> dict:
+        if self.purpose is None or question in self.unmarked_questions:
+            return {}
+        return {PURPOSE_HEADER: self.purpose}
 
     def _search(self, question: str, top_k: int) -> dict:
         results = []
@@ -184,7 +195,10 @@ def get_run(token: str, run_id: str) -> dict:
 
 
 def completed_run(token: str, **kwargs) -> dict:
-    run_id = start_run(token, **kwargs)
+    return completed_run_after(token, start_run(token, **kwargs))
+
+
+def completed_run_after(token: str, run_id: str) -> dict:
     run_worker()
     run = get_run(token, run_id)
     assert run['status'] == 'completed', run
@@ -471,6 +485,45 @@ def test_weave_auth_failure_fails_run(weave, token):
     assert len(weave.requests) == 1
 
 
+@pytest.mark.parametrize(
+    'response',
+    [httpx.Response(403), httpx.Response(403, json={'detail': 'Forbidden'}), httpx.Response(403, json=['x']),
+     httpx.Response(403, content=b'benchmark_not_allowed')],
+)
+def test_plain_forbidden_search_fails_run_as_auth_failure(weave, token, response):
+    create_golden_set(token)
+    weave.scripted = [response]
+    run_id = start_run(token)
+    run_worker()
+    run = get_run(token, run_id)
+    assert (run['status'], run['error']) == ('failed', 'weave_auth_failed')
+    assert [path for path, _, _ in weave.requests] == ['/v1/search']
+
+
+@pytest.mark.parametrize('allow_unmarked', [False, True])
+def test_benchmark_not_allowed_search_fails_run_as_benchmark_unsupported(weave, token, monkeypatch, allow_unmarked):
+    monkeypatch.setitem(settings.weave_targets[INSTALLATION], 'allow_unmarked', allow_unmarked)
+    create_golden_set(token)
+    weave.scripted = [httpx.Response(403, json={'detail': 'benchmark_not_allowed'})]
+    run_id = start_run(token)
+    run_worker()
+    run = get_run(token, run_id)
+    assert (run['status'], run['error']) == ('failed', 'benchmark_unsupported')
+    assert [path for path, _, _ in weave.requests] == ['/v1/search']
+    assert run['results'] == []
+
+
+def test_benchmark_not_allowed_chat_fails_run_as_benchmark_unsupported(weave, token):
+    create_golden_set(token)
+    weave.chat_failures = [httpx.Response(403, json={'detail': 'benchmark_not_allowed'})]
+    run_id = start_run(token)
+    run_worker()
+    run = get_run(token, run_id)
+    assert (run['status'], run['error']) == ('failed', 'benchmark_unsupported')
+    assert [path for path, _, _ in weave.requests] == ['/v1/search', '/v1/chat']
+    assert run['results'] == []
+
+
 def test_missing_target_token_fails_run(weave, token, monkeypatch):
     create_golden_set(token)
     run_id = start_run(token)
@@ -679,16 +732,25 @@ def test_chat_context_is_empty_when_retrieval_used_nothing():
     assert chat_context({'retrieval': {'hits': [{'used': False, 'lineage_id': 'x'}]}}) == []
 
 
-@pytest.mark.parametrize(
-    ('failure', 'code'),
-    [
-        (httpx.ReadTimeout('slow'), 'chat:timeout'),
-        (httpx.RemoteProtocolError('closed'), 'chat:transport_error'),
-        (httpx.Response(500), 'chat:server_error:500'),
-        (httpx.Response(504), 'chat:server_error:504'),
-    ],
-)
-def test_chat_that_may_have_reached_weave_is_not_retried(weave, token, failure, code):
+INDETERMINATE_CHAT_FAILURES = [
+    (httpx.ReadTimeout('slow'), 'chat:timeout'),
+    (httpx.RemoteProtocolError('closed'), 'chat:transport_error'),
+    (httpx.Response(500), 'chat:server_error:500'),
+    (httpx.Response(504), 'chat:server_error:504'),
+]
+
+
+def _fail_chat_once(weave: FakeWeave, failure) -> None:
+    if isinstance(failure, Exception):
+        weave.errors = [None, failure]
+    else:
+        weave.chat_failures = [failure]
+
+
+@pytest.mark.parametrize(('failure', 'code'), INDETERMINATE_CHAT_FAILURES)
+def test_unmarked_chat_that_may_have_reached_weave_is_not_retried(weave, token, monkeypatch, failure, code):
+    monkeypatch.setitem(settings.weave_targets[INSTALLATION], 'allow_unmarked', True)
+    weave.purpose = None
     create_golden_set(token, cases=[CASES[0]])
     if isinstance(failure, Exception):
         weave.errors = [None, failure]
@@ -698,6 +760,180 @@ def test_chat_that_may_have_reached_weave_is_not_retried(weave, token, failure, 
     assert [path for path, _, _ in weave.requests] == ['/v1/search', '/v1/chat']
     assert run['results'][0]['status'] == 'error'
     assert run['results'][0]['error'] == code
+
+
+@pytest.mark.parametrize(('failure', 'code'), INDETERMINATE_CHAT_FAILURES)
+def test_marked_chat_failure_is_retried_with_backoff(weave, token, clock, failure, code):
+    create_golden_set(token, cases=[CASES[0]])
+    _fail_chat_once(weave, failure)
+    run_id = start_run(token)
+    assert run_worker(max_steps=1) == 1
+    with SessionLocal() as db:
+        state = load_target_state(db, INSTALLATION)
+        assert list(db.get(EvalRun, uuid.UUID(run_id)).case_attempts.values()) == [1]
+    assert state.blocked_until - clock.now == 5.0
+    assert run_worker() == 0
+    clock.now = state.blocked_until
+    run_worker()
+    run = get_run(token, run_id)
+    assert run['status'] == 'completed'
+    assert run['results'][0]['status'] == 'completed'
+    assert run['results'][0]['error'] is None
+    assert [path for path, _, _ in weave.requests] == ['/v1/search', '/v1/chat'] * 2
+
+
+def test_marked_chat_failure_honours_retry_after(weave, token, clock):
+    create_golden_set(token, cases=[CASES[0]])
+    _fail_chat_once(weave, httpx.Response(500, headers={'Retry-After': '42'}))
+    run_id = start_run(token)
+    run_worker(max_steps=1)
+    with SessionLocal() as db:
+        assert load_target_state(db, INSTALLATION).blocked_until - clock.now == 42.0
+    clock.now += 42
+    run_worker()
+    assert get_run(token, run_id)['results'][0]['status'] == 'completed'
+
+
+def test_marked_chat_failure_keeps_the_attempt_cap(weave, token, clock):
+    create_golden_set(token, cases=[CASES[0]])
+    weave.overrides[('/v1/chat', CASES[0]['question'])] = httpx.Response(504)
+    run_id = start_run(token)
+    for _ in range(MAX_CASE_RETRIES + 1):
+        run_worker(max_steps=1)
+        with SessionLocal() as db:
+            clock.now = max(clock.now, load_target_state(db, INSTALLATION).blocked_until)
+    run_worker()
+    run = get_run(token, run_id)
+    assert run['status'] == 'completed'
+    assert (run['results'][0]['status'], run['results'][0]['error']) == ('error', 'weave_unavailable')
+    assert [path for path, _, _ in weave.requests] == ['/v1/search', '/v1/chat'] * (MAX_CASE_RETRIES + 1)
+
+
+def test_run_fails_when_weave_does_not_confirm_benchmark_purpose(weave, token):
+    weave.purpose = None
+    create_golden_set(token)
+    run_id = start_run(token)
+    run_worker()
+    run = get_run(token, run_id)
+    assert (run['status'], run['error']) == ('failed', 'benchmark_unsupported')
+    assert [path for path, _, _ in weave.requests] == ['/v1/search']
+    assert run['results'] == []
+
+
+def test_purpose_header_value_is_compared_case_insensitively(weave, token):
+    weave.purpose = ' Benchmark '
+    create_golden_set(token)
+    assert [result['status'] for result in completed_run(token)['results']] == ['completed', 'completed']
+
+
+def test_other_purpose_value_is_not_a_confirmation(weave, token):
+    weave.purpose = 'production'
+    create_golden_set(token)
+    run_id = start_run(token)
+    run_worker()
+    assert get_run(token, run_id)['error'] == 'benchmark_unsupported'
+    assert [path for path, _, _ in weave.requests] == ['/v1/search']
+
+
+def test_purpose_header_is_checked_before_every_chat_call(weave, token):
+    weave.unmarked_questions = {CASES[1]['question']}
+    create_golden_set(token)
+    run_id = start_run(token)
+    run_worker()
+    run = get_run(token, run_id)
+    assert (run['status'], run['error']) == ('failed', 'benchmark_unsupported')
+    assert [result['query_id'] for result in run['results']] == ['q1']
+    assert [path for path, _, _ in weave.requests] == ['/v1/search', '/v1/chat', '/v1/search']
+
+
+@pytest.mark.parametrize(('marked', 'expected_paths'), [(True, ['/v1/search', '/v1/chat']), (False, ['/v1/search'])])
+def test_rejected_search_counts_as_confirmation_only_with_purpose_header(weave, token, marked, expected_paths):
+    create_golden_set(token, cases=[CASES[0]])
+    headers = weave.purpose_headers() if marked else {}
+    weave.overrides[('/v1/search', CASES[0]['question'])] = httpx.Response(422, json={}, headers=headers)
+    run_id = start_run(token)
+    run_worker()
+    run = get_run(token, run_id)
+    assert [path for path, _, _ in weave.requests] == expected_paths
+    if marked:
+        assert run['status'] == 'completed'
+        assert run['results'][0]['error'] == 'search:weave_rejected:422'
+    else:
+        assert (run['status'], run['error']) == ('failed', 'benchmark_unsupported')
+
+
+@pytest.mark.parametrize('allow_unmarked', [True, 'true', 'TRUE'])
+def test_allow_unmarked_target_runs_without_purpose_header(weave, token, monkeypatch, allow_unmarked):
+    monkeypatch.setitem(settings.weave_targets[INSTALLATION], 'allow_unmarked', allow_unmarked)
+    weave.purpose = None
+    create_golden_set(token)
+    run = completed_run(token)
+    assert [result['status'] for result in run['results']] == ['completed', 'completed']
+    assert [path for path, _, _ in weave.requests] == ['/v1/search', '/v1/chat'] * 2
+
+
+@pytest.mark.parametrize('allow_unmarked', [False, 'false'])
+def test_disabled_allow_unmarked_still_requires_purpose_header(weave, token, monkeypatch, allow_unmarked):
+    monkeypatch.setitem(settings.weave_targets[INSTALLATION], 'allow_unmarked', allow_unmarked)
+    weave.purpose = None
+    create_golden_set(token)
+    run_id = start_run(token)
+    run_worker()
+    assert get_run(token, run_id)['error'] == 'benchmark_unsupported'
+
+
+@pytest.mark.parametrize(
+    ('key', 'value'),
+    [('allow_unmarked', 'yes'), ('allow_unmarked', ''), ('base_url', True), ('token_env', True),
+     ('min_interval_ms', False), ('timeout_seconds', True)],
+)
+def test_invalid_target_setting_fails_run(weave, token, monkeypatch, key, value):
+    monkeypatch.setitem(settings.weave_targets[INSTALLATION], key, value)
+    create_golden_set(token)
+    run_id = start_run(token)
+    run_worker()
+    assert get_run(token, run_id)['error'] == 'target_invalid'
+    assert weave.requests == []
+
+
+def test_weave_targets_setting_accepts_json_booleans(monkeypatch):
+    from app.core.config import Settings
+
+    targets = {INSTALLATION: {'base_url': 'https://weave.test', 'token_env': TOKEN_ENV, 'allow_unmarked': True}}
+    monkeypatch.setenv('PULSE_WEAVE_TARGETS', json.dumps(targets))
+    assert Settings().weave_targets == targets
+
+    targets[INSTALLATION]['min_interval_ms'] = 500
+    monkeypatch.setenv('PULSE_WEAVE_TARGETS', json.dumps(targets))
+    with pytest.raises(ValueError):
+        Settings()
+
+
+def test_benchmark_purpose_answers_of_a_run_are_flagged_and_keep_run_and_query_ids(weave, token, clock):
+    create_golden_set(token, cases=[CASES[0]])
+    returned_answer_id = new_uuid()
+    weave.answer_ids = {CASES[0]['question']: returned_answer_id}
+    _fail_chat_once(weave, httpx.Response(500))
+    run_id = start_run(token)
+    run_worker(max_steps=1)
+    with SessionLocal() as db:
+        clock.now = load_target_state(db, INSTALLATION).blocked_until
+    run = completed_run_after(token, run_id)
+    assert run['results'][0]['answer_id'] == returned_answer_id
+
+    retried_answer_id = new_uuid()
+    for answer_id, fixture in ((retried_answer_id, 'answer_failed'), (returned_answer_id, 'answer_completed')):
+        envelope = load_fixture(fixture)
+        envelope.update(event_id=new_uuid(), answer_id=answer_id, purpose='benchmark', run_id=run_id,
+                        query_id=CASES[0]['query_id'])
+        assert post_event(client, make_token(), envelope).status_code == 202
+    drain_jobs()
+    with SessionLocal() as db:
+        answers = {str(answer.answer_id): answer for answer in db.scalars(select(Answer))}
+    assert set(answers) == {retried_answer_id, returned_answer_id}
+    for answer in answers.values():
+        assert answer.is_benchmark is True
+        assert (answer.purpose, answer.run_id, answer.query_id) == ('benchmark', run_id, CASES[0]['query_id'])
 
 
 def test_chat_that_never_reached_weave_is_retried(weave, token, clock):

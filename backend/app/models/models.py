@@ -231,6 +231,9 @@ class FeedbackHistory(Base):
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False)
+    purpose: Mapped[str] = mapped_column(
+        String(16), nullable=False, default='production', server_default='production'
+    )
 
 
 class AnswerCheck(Base):

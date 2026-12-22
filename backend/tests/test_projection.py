@@ -430,6 +430,32 @@ def test_benchmark_purpose_is_kept(writer_token):
     with SessionLocal() as db:
         answer = _answer(db)
         assert (answer.purpose, answer.run_id, answer.query_id) == ('benchmark', 'run-1', 'service-017')
+        assert answer.is_benchmark is True
+
+
+def test_parked_feedback_keeps_its_purpose_and_attaches_to_the_benchmark_answer(writer_token):
+    answer = load_fixture('benchmark_answer')
+    feedback = load_fixture('feedback_upserted')
+    feedback.update(answer_id=answer['answer_id'], purpose='benchmark', run_id='run-1', query_id='service-017')
+    _send(writer_token, feedback)
+    drain_jobs()
+    with SessionLocal() as db:
+        row = db.scalar(select(FeedbackHistory))
+        assert (row.state, row.purpose) == ('pending', 'benchmark')
+
+    _send(writer_token, answer)
+    drain_jobs()
+    with SessionLocal() as db:
+        row = db.scalar(select(FeedbackHistory))
+        assert (row.state, row.purpose) == ('attached', 'benchmark')
+        assert _answer(db).feedback_rating == 'helpful'
+
+
+def test_production_feedback_is_stored_with_production_purpose(writer_token):
+    _send(writer_token, load_fixture('feedback_upserted'))
+    drain_jobs()
+    with SessionLocal() as db:
+        assert db.scalar(select(FeedbackHistory)).purpose == 'production'
 
 
 def test_lock_answer_is_noop_on_sqlite():

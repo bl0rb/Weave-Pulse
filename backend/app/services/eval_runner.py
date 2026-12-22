@@ -18,8 +18,10 @@ from app.services.eval_compare import DEFAULT_MIN_COVERAGE, compare_runs
 from app.services.eval_metrics import rank_metrics, summarize_results, summarize_versions
 from app.services.projection import mark_benchmark_answers
 from app.services.weave_client import (
+    BENCHMARK_PURPOSE,
     DEFAULT_TIMEOUT_SECONDS,
     WeaveAuthFailed,
+    WeaveBenchmarkUnsupported,
     WeaveClient,
     WeaveIndeterminate,
     WeaveInvalidResponse,
@@ -65,6 +67,7 @@ class Target:
     token: str
     min_interval_seconds: float
     timeout_seconds: float
+    allow_unmarked: bool = False
 
 
 class TargetConfigError(Exception):
@@ -109,25 +112,49 @@ def target_configured(installation_id: str) -> bool:
     return installation_id in settings.weave_targets
 
 
+def _target_text(config: dict, key: str) -> str:
+    value = config.get(key, '')
+    if not isinstance(value, str):
+        raise TargetConfigError('target_invalid')
+    return value
+
+
+def _target_number(config: dict, key: str, default: float) -> float:
+    value = config.get(key, str(default))
+    if not isinstance(value, str):
+        raise TargetConfigError('target_invalid')
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise TargetConfigError('target_invalid') from exc
+
+
+def _target_flag(config: dict, key: str) -> bool:
+    value = config.get(key, False)
+    if isinstance(value, str):
+        value = {'true': True, 'false': False}.get(value.strip().lower())
+    if not isinstance(value, bool):
+        raise TargetConfigError('target_invalid')
+    return value
+
+
 def resolve_target(installation_id: str) -> Target:
     config = settings.weave_targets.get(installation_id)
     if not config:
         raise TargetConfigError('target_not_configured')
-    base_url = config.get('base_url') or ''
+    base_url = _target_text(config, 'base_url')
     if not base_url.startswith(('https://', 'http://')):
         raise TargetConfigError('target_invalid')
-    token_env = config.get('token_env')
+    token_env = _target_text(config, 'token_env')
     token = os.environ.get(token_env, '').strip() if token_env else ''
     if not token:
         raise TargetConfigError('target_token_missing')
-    try:
-        min_interval = float(config.get('min_interval_ms', DEFAULT_MIN_INTERVAL_SECONDS * 1000)) / 1000
-        timeout = float(config.get('timeout_seconds', DEFAULT_TIMEOUT_SECONDS))
-    except (TypeError, ValueError) as exc:
-        raise TargetConfigError('target_invalid') from exc
+    min_interval = _target_number(config, 'min_interval_ms', DEFAULT_MIN_INTERVAL_SECONDS * 1000) / 1000
+    timeout = _target_number(config, 'timeout_seconds', DEFAULT_TIMEOUT_SECONDS)
     if min_interval < 0 or timeout <= 0:
         raise TargetConfigError('target_invalid')
-    return Target(installation_id, base_url, token, min_interval, timeout)
+    allow_unmarked = _target_flag(config, 'allow_unmarked')
+    return Target(installation_id, base_url, token, min_interval, timeout, allow_unmarked)
 
 
 def _pace(state: TargetState, interval: float) -> None:
@@ -234,15 +261,22 @@ def _measure(
         try:
             search = client.search(case.question, top_k=max(k_values), run_id=run.id, query_id=case.query_id)
         except (WeaveRejected, WeaveInvalidResponse) as exc:
+            search_purpose = exc.purpose
             errors.append(_error_code('search', exc))
         else:
+            search_purpose = search.purpose
             result.search_hits = search.hits
             result.search_latency_ms = search.latency_ms
             metrics['search'] = rank_metrics(search.hits, case.expected_lineage_ids, k_values)
             versions.update(search.versions)
+        marked = search_purpose == BENCHMARK_PURPOSE
+        if not marked and not target.allow_unmarked:
+            raise WeaveBenchmarkUnsupported()
         _pace(state, target.min_interval_seconds)
         try:
-            chat = client.chat(case.question, bot_id=run.bot_id, run_id=run.id, query_id=case.query_id)
+            chat = client.chat(
+                case.question, bot_id=run.bot_id, run_id=run.id, query_id=case.query_id, retry_safe=marked
+            )
         except (WeaveRejected, WeaveInvalidResponse, WeaveIndeterminate) as exc:
             errors.append(_error_code('chat', exc))
         else:
@@ -353,7 +387,7 @@ def _step(db: Session, run_id: uuid.UUID, state: TargetState) -> bool:
             db.commit()
             return True
         result = _failed_result(run, case, exc)
-    except WeaveAuthFailed as exc:
+    except (WeaveAuthFailed, WeaveBenchmarkUnsupported) as exc:
         run = db.get(EvalRun, run_id)
         _finish(run, FAILED, utcnow(), exc.code)
         db.commit()

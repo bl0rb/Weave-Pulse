@@ -1,0 +1,319 @@
+import logging
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+
+from app.api import answers as answers_api
+from app.core.auth import issue_token
+from app.core.config import settings
+from app.core.db import SessionLocal
+from app.models.models import AnswerCheck
+from tests.conftest import INSTALLATION, TENANT, client, drain_jobs, load_fixture, make_token, new_uuid, post_event
+from tests.test_analytics import completed_event, failed_event, feedback_event, ingest
+from tests.test_postgres import pg_client, pg_sessions  # noqa: F401
+
+
+def reader(scopes=('answers:read',), *, allowed_collections=('service',), installation_id=INSTALLATION) -> str:
+    return make_token(scopes, installation_id=installation_id, allowed_collections=allowed_collections)
+
+
+def get(token: str, path: str, **params):
+    return client.get(path, params=params, headers={'Authorization': f'Bearer {token}'})
+
+
+def list_ids(token: str, **params) -> list[str]:
+    response = get(token, '/v1/answers', **params)
+    assert response.status_code == 200, response.text
+    return [item['answer_id'] for item in response.json()['items']]
+
+
+def content_event(answer_id: str) -> dict:
+    envelope = completed_event(answer_id=answer_id)
+    envelope['profile'] = 'full'
+    envelope['data']['content'] = {
+        'question': 'Wie ändere ich meine Lieferadresse?',
+        'answer': 'Im Kundenkonto unter Adressen.',
+        'passages': [{'citation_id': 'c-3', 'source_job_id': 'job-42', 'text': 'Adressen im Kundenkonto'}],
+    }
+    return envelope
+
+
+def test_list_is_paginated_newest_first(writer_token):
+    ids = [new_uuid() for _ in range(5)]
+    ingest(
+        writer_token,
+        *(completed_event(answer_id=answer_id, occurred_at=f'2026-12-0{index + 1}T10:00:00Z')
+          for index, answer_id in enumerate(ids)),
+    )
+    token = reader()
+    seen: list[str] = []
+    cursor = None
+    pages = 0
+    while True:
+        params = {'limit': 2, **({'cursor': cursor} if cursor else {})}
+        response = get(token, '/v1/answers', **params)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        seen.extend(item['answer_id'] for item in body['items'])
+        pages += 1
+        cursor = body['next_cursor']
+        if cursor is None:
+            break
+    assert pages == 3
+    assert seen == list(reversed(ids))
+
+
+def test_list_cursor_handles_equal_timestamps(writer_token):
+    ids = [new_uuid() for _ in range(4)]
+    ingest(writer_token, *(completed_event(answer_id=answer_id) for answer_id in ids))
+    token = reader()
+    first = get(token, '/v1/answers', limit=3).json()
+    second = get(token, '/v1/answers', limit=3, cursor=first['next_cursor']).json()
+    collected = [item['answer_id'] for item in first['items'] + second['items']]
+    assert sorted(collected) == sorted(ids) and len(set(collected)) == 4
+    assert second['next_cursor'] is None
+
+
+def test_list_filters(writer_token):
+    early, late, other_bot, hr = new_uuid(), new_uuid(), new_uuid(), new_uuid()
+    ingest(
+        writer_token,
+        completed_event(answer_id=early, occurred_at='2026-12-01T10:00:00Z', metadata={'document_type': 'faq'}),
+        completed_event(answer_id=late, occurred_at='2026-12-05T10:00:00Z', metadata={'document_type': 'manual'}),
+        completed_event(answer_id=other_bot, occurred_at='2026-12-03T10:00:00Z', bot_id='other-bot',
+                        metadata={'language': 'de'}),
+        completed_event(answer_id=hr, occurred_at='2026-12-03T10:00:00Z', collection_scope=('service', 'hr'),
+                        metadata={'language': 'de'}),
+    )
+    token = reader(allowed_collections=('service', 'hr'))
+    assert list_ids(token, **{'from': '2026-12-05T00:00:00Z'}) == [late]
+    assert list_ids(token, to='2026-12-02T00:00:00Z') == [early]
+    assert list_ids(token, bot_id='other-bot') == [other_bot]
+    assert list_ids(token, collection='hr') == [hr]
+    assert list_ids(token, metadata_key='document_type', metadata_value='faq') == [early]
+    assert set(list_ids(token, metadata_key='document_type')) == {early, late}
+    assert list_ids(token, installation_id=INSTALLATION, bot_id='other-bot') == [other_bot]
+
+
+def test_metadata_filter_scans_across_chunks(writer_token, monkeypatch):
+    monkeypatch.setattr(answers_api, 'METADATA_SCAN_CHUNK', 2)
+    matching = []
+    envelopes = []
+    for day in range(1, 8):
+        answer_id = new_uuid()
+        tagged = day % 3 == 0
+        if tagged:
+            matching.append(answer_id)
+        envelopes.append(completed_event(
+            answer_id=answer_id,
+            occurred_at=f'2026-12-0{day}T10:00:00Z',
+            metadata={'document_type': 'faq' if tagged else 'manual'},
+        ))
+    ingest(writer_token, *envelopes)
+    token = reader()
+    first = get(token, '/v1/answers', limit=1, metadata_key='document_type', metadata_value='faq').json()
+    assert [item['answer_id'] for item in first['items']] == [matching[1]]
+    second = get(token, '/v1/answers', limit=1, metadata_key='document_type', metadata_value='faq',
+                 cursor=first['next_cursor']).json()
+    assert [item['answer_id'] for item in second['items']] == [matching[0]]
+    assert second['next_cursor'] is None
+
+
+def test_unauthorized_collections_are_invisible_in_list_and_detail(writer_token):
+    visible, mixed, foreign = new_uuid(), new_uuid(), new_uuid()
+    ingest(
+        writer_token,
+        completed_event(answer_id=visible, collection_scope=('service',)),
+        completed_event(answer_id=mixed, collection_scope=('service', 'hr')),
+        completed_event(answer_id=foreign, collection_scope=('hr',)),
+    )
+    token = reader(allowed_collections=('service',))
+    assert list_ids(token) == [visible]
+    assert list_ids(token, collection='hr') == []
+    assert get(token, f'/v1/answers/{visible}').status_code == 200
+    for hidden in (mixed, foreign):
+        response = get(token, f'/v1/answers/{hidden}')
+        assert response.status_code == 404 and response.json()['code'] == 'not_found'
+    assert list_ids(reader(allowed_collections=())) == []
+    assert get(reader(allowed_collections=()), f'/v1/answers/{visible}').status_code == 404
+    other_tenant = make_token(('answers:read',), tenant_id='other', installation_id=INSTALLATION,
+                              allowed_collections=('service',))
+    assert list_ids(other_tenant) == []
+
+
+def test_list_rejects_bad_requests():
+    token = reader()
+    response = get(token, '/v1/answers', cursor='not-a-cursor')
+    assert response.status_code == 400 and response.json()['code'] == 'invalid_cursor'
+    response = get(reader(installation_id='weave-eu-02'), '/v1/answers', installation_id=INSTALLATION)
+    assert response.status_code == 403 and response.json()['code'] == 'installation_forbidden'
+    assert get(token, '/v1/answers', limit=0).status_code == 422
+    assert get(reader(scopes=('analytics:read',)), '/v1/answers').status_code == 403
+
+
+def test_detail_shows_sources_feedback_and_checks(writer_token):
+    answer_id = new_uuid()
+    ingest(
+        writer_token,
+        completed_event(answer_id=answer_id),
+        feedback_event(answer_id, revision=1, rating='helpful', occurred_at='2026-12-01T12:00:00Z'),
+        feedback_event(answer_id, revision=2, rating='outdated', occurred_at='2026-12-01T12:05:00Z'),
+    )
+    with SessionLocal() as db:
+        db.add(AnswerCheck(
+            tenant_id=TENANT,
+            installation_id=INSTALLATION,
+            answer_id=uuid.UUID(answer_id),
+            method='evidence',
+            method_version='1',
+            sample_kind='random',
+            status='done',
+            result={'supported': 1},
+            reason='claim supported',
+            created_at=datetime(2026, 12, 2, tzinfo=timezone.utc),
+        ))
+        db.commit()
+
+    response = get(reader(), f'/v1/answers/{answer_id}')
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail['answer_id'] == answer_id and detail['status'] == 'completed'
+    assert detail['occurred_at'] == '2026-12-01T10:00:00Z'
+    assert detail['retrieval'] == {'result_count': 1, 'scorer': 'reranker-a'}
+    assert detail['sources'] == [{
+        'position': 0,
+        'lineage_id': 'line-17',
+        'source_job_id': 'job-42',
+        'document_version': '3',
+        'citation_id': 'c-3',
+        'collection': 'service',
+        'rank': 1,
+        'score_type': 'rerank',
+        'score': 0.91,
+        'used': True,
+        'cited': True,
+        'metadata': {'document_type': 'faq', 'tags': ['premium']},
+    }]
+    assert detail['feedback']['rating'] == 'outdated' and detail['feedback']['revision'] == 2
+    assert [(row['revision'], row['rating'], row['state']) for row in detail['feedback']['history']] == [
+        (1, 'helpful', 'attached'),
+        (2, 'outdated', 'attached'),
+    ]
+    assert detail['check_status'] == 'done'
+    assert detail['checks'][0]['method'] == 'evidence'
+    assert 'result' not in detail['checks'][0] and 'reason' not in detail['checks'][0]
+    assert detail['content'] is None
+
+
+def test_detail_of_failed_answer(writer_token):
+    answer_id = new_uuid()
+    ingest(writer_token, failed_event(answer_id=answer_id))
+    detail = get(reader(), f'/v1/answers/{answer_id}').json()
+    assert (detail['status'], detail['error_code'], detail['stage']) == ('failed', 'timeout', 'generation')
+    assert detail['sources'] == [] and detail['checks'] == [] and detail['check_status'] is None
+
+
+def test_detail_not_found():
+    assert get(reader(), f'/v1/answers/{new_uuid()}').status_code == 404
+    assert get(reader(), '/v1/answers/not-a-uuid').status_code == 422
+
+
+def test_content_requires_content_scope(writer_token):
+    answer_id = new_uuid()
+    ingest(writer_token, content_event(answer_id))
+    response = get(reader(), f'/v1/answers/{answer_id}', include_content='true')
+    assert response.status_code == 403 and response.json()['code'] == 'content_scope_required'
+    assert get(reader(scopes=('content:read',)), f'/v1/answers/{answer_id}', include_content='true').status_code == 403
+
+
+def test_content_is_returned_and_access_is_logged(writer_token, caplog):
+    answer_id = new_uuid()
+    feedback = feedback_event(answer_id, occurred_at='2026-12-01T12:00:00Z')
+    feedback['profile'] = 'full'
+    feedback['data']['content'] = {'feedback_text': 'Hat geholfen'}
+    ingest(writer_token, content_event(answer_id), feedback)
+    token = reader(scopes=('answers:read', 'content:read'))
+
+    with caplog.at_level(logging.INFO, logger='app.api.answers'):
+        response = get(token, f'/v1/answers/{answer_id}', include_content='true')
+    assert response.status_code == 200, response.text
+    assert response.json()['content'] == {
+        'question': 'Wie ändere ich meine Lieferadresse?',
+        'answer': 'Im Kundenkonto unter Adressen.',
+        'passages': [{'citation_id': 'c-3', 'source_job_id': 'job-42', 'text': 'Adressen im Kundenkonto'}],
+        'feedback_text': {'1': 'Hat geholfen'},
+    }
+    records = [record for record in caplog.records if record.name == 'app.api.answers']
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert answer_id in message and 'kinds=answer,feedback_text,passages,question' in message
+    assert 'Lieferadresse' not in message
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger='app.api.answers'):
+        assert get(token, f'/v1/answers/{answer_id}').json()['content'] is None
+    assert not [record for record in caplog.records if record.name == 'app.api.answers']
+
+
+def test_erased_content_is_not_returned(writer_token):
+    answer_id = new_uuid()
+    erasure = load_fixture('erasure_requested')
+    erasure.update(event_id=new_uuid(), answer_id=answer_id, occurred_at='2026-12-02T10:00:00Z')
+    erasure['data'] = {'scope': 'content'}
+    ingest(writer_token, content_event(answer_id), erasure)
+    token = reader(scopes=('answers:read', 'content:read'))
+    detail = get(token, f'/v1/answers/{answer_id}', include_content='true').json()
+    assert detail['content'] == {}
+    assert detail['content_erased_at'] is not None
+
+
+def test_tenant_wide_reader_needs_installation_for_ambiguous_answer(writer_token):
+    answer_id = new_uuid()
+    other_writer = make_token(installation_id='weave-eu-02')
+    ingest(writer_token, completed_event(answer_id=answer_id))
+    other = completed_event(answer_id=answer_id)
+    other['installation_id'] = 'weave-eu-02'
+    ingest(other_writer, other)
+    token = reader(installation_id=None)
+    response = get(token, f'/v1/answers/{answer_id}')
+    assert response.status_code == 409 and response.json()['code'] == 'installation_required'
+    detail = get(token, f'/v1/answers/{answer_id}', installation_id='weave-eu-02').json()
+    assert detail['installation_id'] == 'weave-eu-02'
+    assert len(list_ids(token)) == 2
+
+
+@pytest.mark.postgres
+def test_reader_queries_on_postgres(pg_client, pg_sessions, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(settings, 'min_group_size', 1)
+
+    def token(scopes, allowed_collections=()):
+        with pg_sessions() as db:
+            _, raw = issue_token(db, label='test', tenant_id=TENANT, installation_id=INSTALLATION, scopes=scopes,
+                                 allowed_collections=allowed_collections)
+            db.commit()
+        return raw
+
+    writer = token(('events:write',))
+    visible = [new_uuid() for _ in range(3)]
+    hidden = new_uuid()
+    envelopes = [completed_event(answer_id=answer_id, metadata={'document_type': 'faq'}) for answer_id in visible]
+    envelopes.append(completed_event(answer_id=hidden, collection_scope=('service', 'hr')))
+    for envelope in envelopes:
+        assert post_event(pg_client, writer, envelope).status_code == 202
+    drain_jobs(pg_sessions)
+
+    headers = {'Authorization': f'Bearer {token(("answers:read", "analytics:read"), ("service",))}'}
+    seen: list[str] = []
+    cursor = None
+    while True:
+        params = {'limit': 2, 'metadata_key': 'document_type', **({'cursor': cursor} if cursor else {})}
+        body = pg_client.get('/v1/answers', params=params, headers=headers).json()
+        seen.extend(item['answer_id'] for item in body['items'])
+        cursor = body['next_cursor']
+        if cursor is None:
+            break
+    assert sorted(seen) == sorted(visible)
+    assert pg_client.get(f'/v1/answers/{hidden}', headers=headers).status_code == 404
+    report = pg_client.get('/v1/analytics/summary', params={'group_by': 'collection'}, headers=headers).json()
+    assert report['requests'] == 3 and [group['value'] for group in report['groups']] == ['service']

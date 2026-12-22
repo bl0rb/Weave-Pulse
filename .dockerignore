@@ -1,0 +1,13 @@
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/*.db
+**/.env
+**/.env.*
+!**/.env.example
+.git
+.github
+backend/tests
+contracts/events/fixtures
+deploy

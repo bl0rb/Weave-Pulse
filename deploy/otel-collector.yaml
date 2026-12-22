@@ -1,0 +1,73 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  bearertokenauth/pulse:
+    token: ${env:PULSE_OTLP_TOKEN}
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  filter/quality_events:
+    error_mode: ignore
+    logs:
+      log_record:
+        - 'not IsMatch(event_name, "^weave\\.(answer\\.(completed|failed|cancelled)|feedback\\.(upserted|deleted)|data\\.erasure_requested)$")'
+
+exporters:
+  otlp_http/pulse:
+    logs_endpoint: ${env:PULSE_LOGS_ENDPOINT}
+    encoding: proto
+    compression: gzip
+    auth:
+      authenticator: bearertokenauth/pulse
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 60s
+      max_elapsed_time: 0s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 5000
+      batch:
+        flush_timeout: 5s
+        min_size: 200
+        max_size: 1000
+  otlp_http/traces:
+    endpoint: ${env:OPERATOR_TRACES_ENDPOINT}
+    sending_queue:
+      enabled: true
+      batch:
+        flush_timeout: 5s
+  otlp_http/metrics:
+    endpoint: ${env:OPERATOR_METRICS_ENDPOINT}
+    sending_queue:
+      enabled: true
+      batch:
+        flush_timeout: 5s
+
+service:
+  extensions: [health_check, bearertokenauth/pulse]
+  pipelines:
+    logs/quality:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/quality_events]
+      exporters: [otlp_http/pulse]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [otlp_http/traces]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [otlp_http/metrics]

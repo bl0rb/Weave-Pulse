@@ -1,0 +1,73 @@
+name: weave-pulse
+
+x-pulse-environment: &pulse-environment
+  PULSE_DATABASE_URL: postgresql+psycopg://pulse:${PULSE_POSTGRES_PASSWORD:?PULSE_POSTGRES_PASSWORD is required}@postgres:5432/pulse
+  PULSE_SECRET_KEY: ${PULSE_SECRET_KEY:?PULSE_SECRET_KEY is required}
+  PULSE_CONTENT_RETENTION_DAYS: ${PULSE_CONTENT_RETENTION_DAYS:-30}
+  PULSE_PENDING_FEEDBACK_TTL_HOURS: ${PULSE_PENDING_FEEDBACK_TTL_HOURS:-168}
+  PULSE_MIN_GROUP_SIZE: ${PULSE_MIN_GROUP_SIZE:-5}
+  PULSE_WEAVE_TARGETS: ${PULSE_WEAVE_TARGETS:-{}}
+  PULSE_API_DOCS_ENABLED: ${PULSE_API_DOCS_ENABLED:-false}
+
+services:
+  postgres:
+    image: postgres:16
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: pulse
+      POSTGRES_PASSWORD: ${PULSE_POSTGRES_PASSWORD:?PULSE_POSTGRES_PASSWORD is required}
+      POSTGRES_DB: pulse
+    volumes:
+      - pulse-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pulse -d pulse"]
+      interval: 5s
+      timeout: 5s
+      retries: 36
+    restart: unless-stopped
+
+  pulse-api:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    image: weave-pulse:${PULSE_VERSION:-dev}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      <<: *pulse-environment
+      RUN_ALEMBIC_ON_STARTUP: "true"
+    ports:
+      - "${PULSE_API_BIND:-127.0.0.1}:${PULSE_API_PORT:-8090}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 36
+      start_period: 10s
+    restart: unless-stopped
+
+  pulse-worker:
+    image: weave-pulse:${PULSE_VERSION:-dev}
+    command: ["python", "-m", "app.worker"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - path: ./.env.targets
+        required: false
+    environment:
+      <<: *pulse-environment
+    depends_on:
+      pulse-api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pulse-postgres:

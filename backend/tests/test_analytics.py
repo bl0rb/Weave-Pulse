@@ -1,0 +1,447 @@
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+
+from app.core.config import settings
+from app.core.db import SessionLocal
+from app.services.metrics import bucket_end, bucket_start, complete_suppression, distribution
+from app.services.projection import mark_benchmark_answers
+from tests.conftest import (
+    INSTALLATION,
+    TENANT,
+    client,
+    drain_jobs,
+    load_fixture,
+    make_token,
+    new_uuid,
+    otlp_request,
+    post_event,
+    post_logs,
+)
+
+EXAMPLE_REPORT = {
+    'completed': 2,
+    'answered': 1,
+    'clarify_rate': {'value': 0.5, 'n': 2},
+    'citation_rate': {'value': 1.0, 'n': 1},
+    'positive_feedback_rate': {'value': None, 'n': 0},
+    'completeness': 'unknown',
+}
+
+
+def completed_event(
+    *,
+    answer_id: str | None = None,
+    occurred_at: str = '2026-12-01T10:00:00Z',
+    outcome: str = 'answered',
+    cited: bool | None = True,
+    collection_scope=('service',),
+    bot_id: str = 'service-assistant',
+    channel: str = 'chat_stream',
+    metadata: dict | None = None,
+    duration_ms: int | None = 1000,
+    ttft_ms: int | None = 200,
+) -> dict:
+    envelope = load_fixture('answer_completed')
+    envelope.update(
+        event_id=new_uuid(),
+        answer_id=answer_id or new_uuid(),
+        occurred_at=occurred_at,
+        collection_scope=list(collection_scope),
+    )
+    data = envelope['data']
+    data.update(outcome=outcome, bot_id=bot_id, channel=channel, duration_ms=duration_ms, ttft_ms=ttft_ms)
+    source = data['sources'][0]
+    source.update(cited=cited, collection=collection_scope[0] if collection_scope else None)
+    if metadata is not None:
+        source['metadata'] = metadata
+    return envelope
+
+
+def failed_event(*, answer_id: str | None = None, occurred_at: str = '2026-12-01T11:00:00Z') -> dict:
+    envelope = load_fixture('answer_failed')
+    envelope.update(event_id=new_uuid(), answer_id=answer_id or new_uuid(), occurred_at=occurred_at)
+    return envelope
+
+
+def feedback_event(answer_id: str, *, revision: int = 1, rating: str = 'helpful', occurred_at: str) -> dict:
+    envelope = load_fixture('feedback_upserted')
+    envelope.update(event_id=new_uuid(), answer_id=answer_id, occurred_at=occurred_at)
+    envelope['data'] = {'revision': revision, 'rating': rating, 'reason_code': None}
+    return envelope
+
+
+def ingest(token: str, *envelopes: dict) -> None:
+    for envelope in envelopes:
+        response = post_event(client, token, envelope)
+        assert response.status_code in (200, 202), response.text
+    drain_jobs()
+
+
+def reader(scopes=('analytics:read',), *, allowed_collections=('service',), installation_id=INSTALLATION) -> str:
+    return make_token(scopes, installation_id=installation_id, allowed_collections=allowed_collections)
+
+
+def summary(token: str, **params):
+    return client.get('/v1/analytics/summary', params=params, headers={'Authorization': f'Bearer {token}'})
+
+
+def summary_ok(token: str, **params) -> dict:
+    response = summary(token, **params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def numbers(report: dict) -> dict:
+    return {key: value for key, value in report.items() if key != 'as_of'}
+
+
+@pytest.fixture
+def no_suppression(monkeypatch):
+    monkeypatch.setattr(settings, 'min_group_size', 1)
+
+
+def test_example_report_is_reproduced(writer_token, no_suppression):
+    ingest(
+        writer_token,
+        completed_event(outcome='answered', cited=True),
+        completed_event(outcome='clarify', cited=None),
+    )
+    report = summary_ok(reader())
+    assert {key: report[key] for key in EXAMPLE_REPORT} == EXAMPLE_REPORT
+    assert report['requests'] == 2
+    assert report['tenant_id'] == TENANT and report['installation_id'] == INSTALLATION
+    assert report['suppressed'] is False
+    datetime.fromisoformat(report['as_of'].replace('Z', '+00:00'))
+
+
+def test_report_metric_definitions(writer_token, no_suppression):
+    first, second, third = new_uuid(), new_uuid(), new_uuid()
+    ingest(
+        writer_token,
+        completed_event(answer_id=first, outcome='answered', cited=True, duration_ms=100, ttft_ms=10),
+        completed_event(answer_id=second, outcome='answered', cited=False, duration_ms=300, ttft_ms=None),
+        completed_event(answer_id=third, outcome='no_context', channel='openai', duration_ms=200, ttft_ms=30),
+        failed_event(),
+        feedback_event(first, rating='helpful', occurred_at='2026-12-01T12:00:00Z'),
+        feedback_event(second, rating='wrong', occurred_at='2026-12-01T12:00:00Z'),
+        feedback_event(third, rating='outdated', occurred_at='2026-12-01T12:00:00Z'),
+    )
+    report = summary_ok(reader())
+    assert (report['requests'], report['completed'], report['failed'], report['cancelled']) == (4, 3, 1, 0)
+    assert report['answered'] == 2
+    assert report['no_context_rate'] == {'value': 1 / 3, 'n': 3}
+    assert report['citation_rate'] == {'value': 0.5, 'n': 2}
+    assert report['positive_feedback_rate'] == {'value': 1 / 3, 'n': 3}
+    assert report['feedback_coverage'] == {'value': 1.0, 'n': 2}
+    assert report['feedback_unknown_rating'] == 0
+    assert report['latency_ms'] == {'median': 200, 'p95': 300, 'n': 3}
+    assert report['ttft_ms'] == {'median': 20.0, 'p95': 30, 'n': 2}
+
+
+def test_unknown_citations_are_not_counted_as_uncited(writer_token, no_suppression):
+    no_sources = completed_event(outcome='answered')
+    no_sources['data']['sources'] = []
+    ingest(
+        writer_token,
+        completed_event(outcome='answered', cited=True),
+        completed_event(outcome='answered', cited=None),
+        completed_event(outcome='answered', cited=None),
+        no_sources,
+    )
+    report = summary_ok(reader())
+    assert report['answered'] == 4
+    assert report['citation_rate'] == {'value': 1.0, 'n': 1}
+    assert report['citation_unknown'] == 3
+
+
+def test_empty_denominators_are_null(writer_token, no_suppression):
+    ingest(writer_token, failed_event())
+    report = summary_ok(reader())
+    assert (report['requests'], report['completed'], report['failed']) == (1, 0, 1)
+    for key in ('clarify_rate', 'no_context_rate', 'citation_rate', 'positive_feedback_rate', 'feedback_coverage'):
+        assert report[key] == {'value': None, 'n': 0}
+    assert report['latency_ms'] == {'median': None, 'p95': None, 'n': 0}
+    assert report['ttft_ms'] == {'median': None, 'p95': None, 'n': 0}
+
+
+def test_empty_report_has_zero_counts_and_null_rates():
+    report = summary_ok(reader())
+    assert report['requests'] == 0 and report['completed'] == 0
+    assert report['clarify_rate'] == {'value': None, 'n': 0}
+    assert report['suppressed'] is False
+
+
+def test_benchmark_answers_and_duplicate_deliveries_do_not_change_numbers(writer_token, no_suppression):
+    answered = completed_event(outcome='answered', cited=True)
+    clarify = completed_event(outcome='clarify', cited=None)
+    ingest(writer_token, answered, clarify)
+    baseline = numbers(summary_ok(reader()))
+
+    for envelope in (answered, clarify):
+        response = post_event(client, writer_token, envelope)
+        assert response.status_code == 200 and response.json()['status'] == 'duplicate'
+    response = post_logs(client, writer_token, otlp_request([answered, clarify]))
+    assert response.status_code == 200
+    benchmark = load_fixture('benchmark_answer')
+    benchmark.update(event_id=new_uuid(), answer_id=new_uuid(), occurred_at='2026-12-01T10:05:00Z')
+    flagged_id = new_uuid()
+    ingest(writer_token, benchmark, completed_event(answer_id=flagged_id, outcome='refused'))
+    with SessionLocal() as db:
+        assert mark_benchmark_answers(db, TENANT, INSTALLATION, [uuid.UUID(flagged_id)]) == 1
+        db.commit()
+
+    assert numbers(summary_ok(reader())) == baseline
+
+
+def test_second_terminal_event_is_counted_once(writer_token, no_suppression):
+    answer_id = new_uuid()
+    ingest(writer_token, completed_event(answer_id=answer_id), failed_event(answer_id=answer_id))
+    report = summary_ok(reader())
+    assert (report['requests'], report['completed'], report['failed'], report['conflicts']) == (1, 1, 0, 1)
+
+
+def test_unauthorized_collections_are_invisible_in_aggregates(writer_token, no_suppression):
+    ingest(
+        writer_token,
+        completed_event(collection_scope=('service',)),
+        completed_event(collection_scope=('service', 'hr'), outcome='clarify'),
+        completed_event(collection_scope=('hr',), outcome='no_context'),
+    )
+    service_only = summary_ok(reader(allowed_collections=('service',)))
+    assert (service_only['requests'], service_only['answered']) == (1, 1)
+    assert service_only['clarify_rate'] == {'value': 0.0, 'n': 1}
+
+    both = summary_ok(reader(allowed_collections=('service', 'hr')))
+    assert both['requests'] == 3
+
+    nothing = summary_ok(reader(allowed_collections=()))
+    assert nothing['requests'] == 0
+
+    filtered = summary_ok(reader(allowed_collections=('service',)), collection='hr')
+    assert filtered['requests'] == 0
+
+    grouped = summary_ok(reader(allowed_collections=('service',)), group_by='collection')
+    assert [group['value'] for group in grouped['groups']] == ['service']
+
+
+def test_other_tenant_and_installation_are_invisible(writer_token, no_suppression):
+    ingest(writer_token, completed_event())
+    other_tenant = make_token(('analytics:read',), tenant_id='other', installation_id=INSTALLATION,
+                              allowed_collections=('service',))
+    assert summary_ok(other_tenant)['requests'] == 0
+    other_installation = reader(installation_id='weave-eu-02')
+    assert summary_ok(other_installation)['requests'] == 0
+    response = summary(other_installation, installation_id=INSTALLATION)
+    assert response.status_code == 403 and response.json()['code'] == 'installation_forbidden'
+
+
+def test_tenant_wide_reader_must_name_installation(writer_token, no_suppression):
+    ingest(writer_token, completed_event())
+    token = reader(installation_id=None)
+    response = summary(token)
+    assert response.status_code == 422 and response.json()['code'] == 'installation_required'
+    assert summary_ok(token, installation_id=INSTALLATION)['requests'] == 1
+
+
+def test_scope_is_required():
+    response = summary(reader(scopes=('answers:read',)))
+    assert response.status_code == 403
+    assert summary(make_token(('analytics:read',), expires_days=-1)).status_code == 401
+
+
+def test_late_feedback_updates_the_answers_period(writer_token, no_suppression):
+    answer_id = new_uuid()
+    ingest(writer_token, completed_event(answer_id=answer_id, occurred_at='2026-12-01T10:00:00Z'))
+    before = summary_ok(reader(), granularity='day')
+    assert before['buckets'][0]['positive_feedback_rate'] == {'value': None, 'n': 0}
+
+    ingest(writer_token, feedback_event(answer_id, rating='helpful', occurred_at='2026-12-03T09:00:00Z'))
+    after = summary_ok(reader(), granularity='day')
+    assert [bucket['period_start'] for bucket in after['buckets']] == ['2026-12-01T00:00:00Z']
+    assert after['buckets'][0]['period_end'] == '2026-12-02T00:00:00Z'
+    assert after['buckets'][0]['positive_feedback_rate'] == {'value': 1.0, 'n': 1}
+    assert after['buckets'][0]['feedback_coverage'] == {'value': 1.0, 'n': 1}
+
+    later_period = summary_ok(reader(), **{'from': '2026-12-03T00:00:00Z', 'to': '2026-12-04T00:00:00Z'})
+    assert later_period['requests'] == 0
+    assert later_period['positive_feedback_rate'] == {'value': None, 'n': 0}
+
+
+def test_feedback_revision_changes_current_state(writer_token, no_suppression):
+    answer_id = new_uuid()
+    ingest(
+        writer_token,
+        completed_event(answer_id=answer_id),
+        feedback_event(answer_id, revision=2, rating='wrong', occurred_at='2026-12-02T09:00:00Z'),
+        feedback_event(answer_id, revision=1, rating='helpful', occurred_at='2026-12-02T08:00:00Z'),
+    )
+    assert summary_ok(reader())['positive_feedback_rate'] == {'value': 0.0, 'n': 1}
+
+
+def test_erasure_removes_answer_from_its_period(writer_token, no_suppression):
+    erased_id = new_uuid()
+    ingest(writer_token, completed_event(answer_id=erased_id), completed_event(outcome='clarify'))
+    assert summary_ok(reader())['requests'] == 2
+    erasure = load_fixture('erasure_requested')
+    erasure.update(event_id=new_uuid(), answer_id=erased_id, occurred_at='2026-12-05T10:00:00Z')
+    erasure['data'] = {'scope': 'all'}
+    ingest(writer_token, erasure)
+    report = summary_ok(reader(), granularity='day')
+    assert report['requests'] == 1 and report['answered'] == 0
+    assert [bucket['period_start'] for bucket in report['buckets']] == ['2026-12-01T00:00:00Z']
+
+
+def test_time_range_and_granularity(writer_token, no_suppression):
+    ingest(
+        writer_token,
+        completed_event(occurred_at='2026-11-30T23:59:59Z'),
+        completed_event(occurred_at='2026-12-01T00:00:00Z'),
+        completed_event(occurred_at='2026-12-07T12:00:00Z'),
+        completed_event(occurred_at='2026-12-08T00:00:00Z'),
+    )
+    ranged = summary_ok(reader(), **{'from': '2026-12-01T00:00:00Z', 'to': '2026-12-08T00:00:00Z'})
+    assert ranged['requests'] == 2
+    assert ranged['from'] == '2026-12-01T00:00:00Z' and ranged['to'] == '2026-12-08T00:00:00Z'
+
+    weekly = summary_ok(reader(), granularity='week')
+    assert [(bucket['period_start'], bucket['requests']) for bucket in weekly['buckets']] == [
+        ('2026-11-30T00:00:00Z', 2),
+        ('2026-12-07T00:00:00Z', 2),
+    ]
+    monthly = summary_ok(reader(), granularity='month')
+    assert [(bucket['period_start'], bucket['period_end'], bucket['requests']) for bucket in monthly['buckets']] == [
+        ('2026-11-01T00:00:00Z', '2026-12-01T00:00:00Z', 1),
+        ('2026-12-01T00:00:00Z', '2027-01-01T00:00:00Z', 3),
+    ]
+    assert summary_ok(reader())['buckets'] is None
+
+
+def test_invalid_parameters_are_rejected():
+    token = reader()
+    response = summary(token, **{'from': '2026-12-02T00:00:00Z', 'to': '2026-12-01T00:00:00Z'})
+    assert response.status_code == 422 and response.json()['code'] == 'invalid_range'
+    response = summary(token, metadata_value='faq')
+    assert response.status_code == 422 and response.json()['code'] == 'metadata_key_required'
+    response = summary(token, group_by='metadata')
+    assert response.status_code == 422 and response.json()['code'] == 'metadata_key_required'
+    assert summary(token, granularity='year').status_code == 422
+
+
+def test_small_groups_are_suppressed(writer_token):
+    assert settings.min_group_size == 5
+    answer_ids = [new_uuid() for _ in range(6)]
+    ingest(
+        writer_token,
+        *(completed_event(answer_id=answer_id, bot_id='bot-a') for answer_id in answer_ids),
+        completed_event(bot_id='bot-b'),
+        completed_event(bot_id='bot-b', outcome='clarify'),
+        feedback_event(answer_ids[0], rating='helpful', occurred_at='2026-12-01T12:00:00Z'),
+    )
+    report = summary_ok(reader(), group_by='bot')
+    assert report['requests'] == 8 and report['suppressed'] is False
+    assert report['positive_feedback_rate'] == {'value': None, 'n': None, 'suppressed': True}
+    assert report['clarify_rate'] == {'value': 1 / 8, 'n': 8}
+
+    bot_a, bot_b = report['groups']
+    assert bot_a['value'] == 'bot-a' and bot_a['suppressed'] is True and bot_a['requests'] is None
+    assert bot_a['citation_rate'] == {'value': None, 'n': None, 'suppressed': True}
+    assert bot_b['value'] == 'bot-b' and bot_b['suppressed'] is True
+    assert bot_b['requests'] is None and bot_b['completed'] is None and bot_b['answered'] is None
+    assert bot_b['clarify_rate'] == {'value': None, 'n': None, 'suppressed': True}
+    assert bot_b['latency_ms'] == {'median': None, 'p95': None, 'n': None, 'suppressed': True}
+
+    small = summary_ok(reader(), bot_id='bot-b')
+    assert small['suppressed'] is True and small['requests'] is None
+    complement_of_small = summary_ok(reader(), bot_id='bot-a')
+    assert complement_of_small['suppressed'] is True and complement_of_small['requests'] is None
+
+
+def test_suppressed_group_cannot_be_derived_from_the_total(writer_token):
+    big = [new_uuid() for _ in range(6)]
+    small = [new_uuid() for _ in range(2)]
+    ingest(
+        writer_token,
+        *(completed_event(answer_id=answer_id, bot_id='big') for answer_id in big),
+        *(completed_event(answer_id=answer_id, bot_id='small') for answer_id in small),
+        *(feedback_event(answer_id, rating='helpful', occurred_at='2026-12-01T12:00:00Z') for answer_id in big),
+        *(feedback_event(answer_id, rating='wrong', occurred_at='2026-12-01T12:00:00Z') for answer_id in small),
+    )
+    report = summary_ok(reader(), group_by='bot')
+    assert report['positive_feedback_rate'] == {'value': 0.75, 'n': 8}
+    assert all(group['suppressed'] for group in report['groups'])
+    assert all(group['positive_feedback_rate']['suppressed'] for group in report['groups'])
+
+
+def test_suppressed_bucket_cannot_be_derived_from_the_total(writer_token):
+    ingest(
+        writer_token,
+        *(completed_event(occurred_at='2026-12-01T10:00:00Z') for _ in range(6)),
+        *(completed_event(occurred_at='2026-12-02T10:00:00Z') for _ in range(2)),
+    )
+    report = summary_ok(reader(), granularity='day')
+    assert report['requests'] == 8
+    assert [bucket['suppressed'] for bucket in report['buckets']] == [True, True]
+
+    window = summary_ok(reader(), **{'from': '2026-12-01T00:00:00Z', 'to': '2026-12-02T00:00:00Z'})
+    assert window['suppressed'] is True and window['requests'] is None
+
+
+def test_small_siblings_that_together_reach_the_minimum_keep_the_rest_visible(writer_token):
+    ingest(
+        writer_token,
+        *(completed_event(bot_id='big') for _ in range(6)),
+        *(completed_event(bot_id='small-1') for _ in range(3)),
+        *(completed_event(bot_id='small-2') for _ in range(2)),
+    )
+    groups = {group['value']: group for group in summary_ok(reader(), group_by='bot')['groups']}
+    assert groups['big']['suppressed'] is False and groups['big']['requests'] == 6
+    assert groups['small-1']['suppressed'] is True and groups['small-2']['suppressed'] is True
+
+
+def test_rate_cells_get_complementary_suppression():
+    assert complete_suppression([False, True, False], [10, 2, 6], 5) == [False, True, True]
+    assert complete_suppression([False, True, True], [10, 2, 3], 5) == [False, True, True]
+    assert complete_suppression([False, False], [3, 0], 5) == [False, False]
+    assert complete_suppression([True, False], [2, 0], 5) == [True, False]
+
+
+def test_metadata_filter_and_grouping(writer_token, no_suppression):
+    ingest(
+        writer_token,
+        completed_event(metadata={'document_type': 'faq', 'tags': ['premium', 'billing']}),
+        completed_event(metadata={'document_type': 'manual', 'tags': ['premium'], 'pages': 3}),
+        completed_event(metadata={'language': 'de'}),
+    )
+    token = reader()
+    assert summary_ok(token, metadata_key='document_type')['requests'] == 2
+    assert summary_ok(token, metadata_key='document_type', metadata_value='faq')['requests'] == 1
+    assert summary_ok(token, metadata_key='tags', metadata_value='premium')['requests'] == 2
+    assert summary_ok(token, metadata_key='pages', metadata_value='3')['requests'] == 1
+    grouped = summary_ok(token, metadata_key='tags', group_by='metadata')
+    assert [(group['value'], group['requests']) for group in grouped['groups']] == [('billing', 1), ('premium', 2)]
+
+
+def test_unassigned_feedback_is_shown_to_admins_only(writer_token, no_suppression):
+    ingest(writer_token, feedback_event(new_uuid(), occurred_at='2026-12-01T12:00:00Z'))
+    assert summary_ok(reader())['data_gaps'] == {'feedback_unassigned': {'pending': None, 'orphaned': None}}
+    admin = reader(scopes=('analytics:read', 'quality:admin'))
+    assert summary_ok(admin)['data_gaps'] == {'feedback_unassigned': {'pending': 1, 'orphaned': 0}}
+
+
+def test_bucket_boundaries():
+    moment = datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc)
+    assert bucket_start(moment, 'day') == datetime(2026, 12, 31, tzinfo=timezone.utc)
+    assert bucket_start(moment, 'week') == datetime(2026, 12, 28, tzinfo=timezone.utc)
+    month = bucket_start(moment, 'month')
+    assert month == datetime(2026, 12, 1, tzinfo=timezone.utc)
+    assert bucket_end(month, 'month') == datetime(2027, 1, 1, tzinfo=timezone.utc)
+    assert bucket_start(datetime(2026, 12, 1, 5), 'day') == datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+def test_distribution_uses_median_and_nearest_rank_p95():
+    assert distribution([None, 5]) == {'median': 5, 'p95': 5, 'n': 1}
+    values = list(range(1, 21))
+    assert distribution(values) == {'median': 10.5, 'p95': 19, 'n': 20}
+    assert distribution([]) == {'median': None, 'p95': None, 'n': 0}

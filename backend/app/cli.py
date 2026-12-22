@@ -1,0 +1,112 @@
+import argparse
+import sys
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+
+from app.core.auth import SCOPES, issue_token
+from app.core.db import SessionLocal
+from app.models.models import ApiToken
+
+
+def run_create_token(
+    *,
+    label: str,
+    tenant_id: str,
+    installation_id: str | None,
+    scopes: list[str],
+    allowed_collections: list[str],
+    expires_days: int | None,
+) -> int:
+    with SessionLocal() as db:
+        try:
+            token, raw_token = issue_token(
+                db,
+                label=label,
+                tenant_id=tenant_id,
+                installation_id=installation_id,
+                scopes=scopes,
+                allowed_collections=allowed_collections,
+                expires_days=expires_days,
+            )
+        except ValueError as exc:
+            print(f'error: {exc}', file=sys.stderr)
+            return 1
+        db.commit()
+        print(f'created token {token.id} ({label})')
+        print(f'token (shown once, store it now): {raw_token}')
+    return 0
+
+
+def run_revoke_token(*, token_id: str) -> int:
+    try:
+        parsed = uuid.UUID(token_id)
+    except ValueError:
+        print(f'error: {token_id!r} is not a token id', file=sys.stderr)
+        return 1
+    with SessionLocal() as db:
+        token = db.get(ApiToken, parsed)
+        if token is None:
+            print(f'error: token {token_id} not found', file=sys.stderr)
+            return 1
+        if token.revoked_at is None:
+            token.revoked_at = datetime.now(timezone.utc)
+            db.commit()
+        print(f'revoked token {token_id}')
+    return 0
+
+
+def run_list_tokens(*, tenant_id: str | None) -> int:
+    with SessionLocal() as db:
+        query = select(ApiToken).order_by(ApiToken.created_at)
+        if tenant_id:
+            query = query.where(ApiToken.tenant_id == tenant_id)
+        for token in db.scalars(query):
+            state = 'revoked' if token.revoked_at else 'active'
+            expires = token.expires_at.isoformat() if token.expires_at else '-'
+            print(
+                f'{token.id}\t{token.label}\t{token.tenant_id}\t{token.installation_id or "*"}\t'
+                f'{",".join(token.scopes)}\t{",".join(token.allowed_collections) or "-"}\t{expires}\t{state}'
+            )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog='python -m app.cli')
+    commands = parser.add_subparsers(dest='command', required=True)
+
+    create = commands.add_parser('create-token')
+    create.add_argument('--label', required=True)
+    create.add_argument('--tenant', required=True)
+    create.add_argument('--installation')
+    create.add_argument('--scope', action='append', required=True, choices=SCOPES, dest='scopes')
+    create.add_argument('--collection', action='append', default=[], dest='collections')
+    create.add_argument('--expires-days', type=int)
+
+    revoke = commands.add_parser('revoke-token')
+    revoke.add_argument('--id', required=True)
+
+    listing = commands.add_parser('list-tokens')
+    listing.add_argument('--tenant')
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == 'create-token':
+        return run_create_token(
+            label=args.label,
+            tenant_id=args.tenant,
+            installation_id=args.installation,
+            scopes=args.scopes,
+            allowed_collections=args.collections,
+            expires_days=args.expires_days,
+        )
+    if args.command == 'revoke-token':
+        return run_revoke_token(token_id=args.id)
+    return run_list_tokens(tenant_id=args.tenant)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

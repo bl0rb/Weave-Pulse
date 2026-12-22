@@ -1,11 +1,11 @@
 import json
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import Query
-from sqlalchemy import ColumnElement, exists, false
+from sqlalchemy import ColumnElement, and_, exists, false
 
 from app.core.auth import Principal
 from app.models.models import (
@@ -14,9 +14,10 @@ from app.models.models import (
     Answer,
     AnswerCollection,
     AnswerMetadata,
-    AnswerSource,
+    ErasureMarker,
     EvalRun,
     EvalRunCollection,
+    FeedbackHistory,
 )
 
 METADATA_FILTER_LENGTH = METADATA_KEY_LENGTH
@@ -62,8 +63,8 @@ def answer_filter_params(
 ) -> AnswerFilters:
     return AnswerFilters(
         installation_id=installation_id,
-        from_=as_utc(from_) if from_ is not None else None,
-        to=as_utc(to) if to is not None else None,
+        from_=from_,
+        to=to,
         bot_id=bot_id,
         collection=collection,
         metadata_key=metadata_key,
@@ -71,24 +72,44 @@ def answer_filter_params(
     )
 
 
-def validate_filters(principal: Principal, filters: AnswerFilters) -> None:
+def validate_filters(principal: Principal, filters: AnswerFilters) -> AnswerFilters:
     if filters.installation_id is not None and not principal.can_read_installation(filters.installation_id):
         raise FilterRejected(403, 'installation_forbidden', 'Credential does not cover this installation')
-    texts = (filters.bot_id, filters.collection, filters.metadata_key, filters.metadata_value)
+    texts = (
+        filters.installation_id, filters.bot_id, filters.collection, filters.metadata_key, filters.metadata_value
+    )
     if any('\x00' in text for text in texts if text is not None):
         raise FilterRejected(422, 'invalid_filter', 'Filters must not contain NUL characters')
+    try:
+        filters = replace(
+            filters,
+            from_=as_utc(filters.from_) if filters.from_ is not None else None,
+            to=as_utc(filters.to) if filters.to is not None else None,
+        )
+    except OverflowError as exc:
+        raise FilterRejected(422, 'invalid_range', '`from` and `to` must be representable in UTC') from exc
     if filters.from_ is not None and filters.to is not None and filters.from_ >= filters.to:
         raise FilterRejected(422, 'invalid_range', '`from` must be earlier than `to`')
     if filters.metadata_value is not None and filters.metadata_key is None:
         raise FilterRejected(422, 'metadata_key_required', 'metadata_value requires metadata_key')
+    return filters
 
 
 def effective_installation(principal: Principal, filters: AnswerFilters) -> str | None:
     return filters.installation_id or principal.installation_id
 
 
+def erasure_requested(record: type[Answer] | type[FeedbackHistory]) -> ColumnElement[bool]:
+    return exists().where(
+        ErasureMarker.tenant_id == record.tenant_id,
+        ErasureMarker.installation_id == record.installation_id,
+        ErasureMarker.answer_id == record.answer_id,
+        ErasureMarker.scope == 'all',
+    )
+
+
 def visible_answer_clauses(principal: Principal) -> list[ColumnElement[bool]]:
-    clauses: list[ColumnElement[bool]] = [Answer.tenant_id == principal.tenant_id]
+    clauses: list[ColumnElement[bool]] = [Answer.tenant_id == principal.tenant_id, ~erasure_requested(Answer)]
     if principal.installation_id is not None:
         clauses.append(Answer.installation_id == principal.installation_id)
     allowed = sorted(principal.allowed_collections)
@@ -100,6 +121,10 @@ def visible_answer_clauses(principal: Principal) -> list[ColumnElement[bool]]:
         ~exists().where(AnswerCollection.answer_ref == Answer.id, AnswerCollection.collection.not_in(allowed))
     )
     return clauses
+
+
+def production_answers() -> ColumnElement[bool]:
+    return and_(Answer.purpose == 'production', Answer.is_benchmark.is_(False))
 
 
 def visible_run_clauses(principal: Principal) -> list[ColumnElement[bool]]:
@@ -157,13 +182,3 @@ def answer_metadata_entries(sources: Iterable[dict[str, Any]]) -> list[tuple[str
             if len(key) <= METADATA_KEY_LENGTH:
                 values.setdefault(key, set()).update(metadata_text_values(value))
     return [(key, value) for key in sorted(values) for value in sorted(values[key]) or [None]]
-
-
-def matches_metadata(sources: Iterable[AnswerSource], key: str | None, value: str | None) -> bool:
-    if key is None:
-        return True
-    for source in sources:
-        metadata = source.source_metadata or {}
-        if key in metadata and (value is None or value in metadata_text_values(metadata[key])):
-            return True
-    return False

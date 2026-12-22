@@ -41,8 +41,9 @@ exporters:
       queue_size: 5000
       batch:
         flush_timeout: 5s
-        min_size: 200
-        max_size: 1000
+        sizer: bytes
+        min_size: 262144
+        max_size: 4194304
   otlp_http/traces:
     endpoint: ${env:OPERATOR_TRACES_ENDPOINT}
     sending_queue:

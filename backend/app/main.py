@@ -18,19 +18,13 @@ from app.api.events import router as events_router
 from app.api.golden_sets import router as golden_sets_router
 from app.api.me import router as me_router
 from app.api.otlp import router as otlp_router
-from app.core.config import insecure_secret_key_reason, settings
+from app.core.config import require_secure_secret_key, settings
 from app.core.db import get_db
 from app.core.request_id import RequestIdMiddleware
 from app.core.version import pulse_version
 from app.schemas.health import HealthResponse
 
-_secret_key_problem = insecure_secret_key_reason(settings)
-if _secret_key_problem:
-    raise RuntimeError(
-        f'{_secret_key_problem} -- refusing to start. Set PULSE_SECRET_KEY to a random value of at least 32 '
-        'characters (e.g. `openssl rand -hex 32`), or PULSE_ALLOW_INSECURE_DEV_SECRET_KEY=true for a local '
-        'dev server only.'
-    )
+require_secure_secret_key(settings)
 
 
 class _BodyTooLarge(HTTPException):

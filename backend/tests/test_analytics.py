@@ -360,6 +360,24 @@ def test_erasure_removes_answer_from_its_period(writer_token, no_suppression):
     assert [bucket['period_start'] for bucket in report['buckets']] == ['2026-12-01T00:00:00Z']
 
 
+def test_acknowledged_erasure_hides_the_answer_before_it_is_processed(writer_token, no_suppression):
+    erased_id, orphan_id = new_uuid(), new_uuid()
+    ingest(
+        writer_token,
+        completed_event(answer_id=erased_id),
+        completed_event(outcome='clarify'),
+        feedback_event(orphan_id, occurred_at='2026-12-01T12:00:00Z'),
+    )
+    for answer_id in (erased_id, orphan_id):
+        erasure = load_fixture('erasure_requested')
+        erasure.update(event_id=new_uuid(), answer_id=answer_id, occurred_at='2026-12-05T10:00:00Z')
+        erasure['data'] = {'scope': 'all'}
+        assert post_event(client, writer_token, erasure).status_code == 202
+    report = summary_ok(reader(scopes=('analytics:read', 'quality:admin')), group_by='bot')
+    assert (report['requests'], report['answered'], report['groups'][0]['requests']) == (1, 0, 1)
+    assert report['data_gaps'] == {'feedback_unassigned': {'pending': 0, 'orphaned': 0}}
+
+
 def test_time_range_and_granularity(writer_token, no_suppression):
     ingest(
         writer_token,
@@ -394,6 +412,54 @@ def test_invalid_parameters_are_rejected():
     response = summary(token, group_by='metadata')
     assert response.status_code == 422 and response.json()['code'] == 'metadata_key_required'
     assert summary(token, granularity='year').status_code == 422
+
+
+@pytest.mark.parametrize(
+    'params',
+    [
+        {'from': '0001-01-01T00:00:00+02:00'},
+        {'to': '9999-12-31T23:00:00-02:00'},
+    ],
+)
+def test_times_that_do_not_exist_in_utc_are_rejected(params):
+    response = summary(reader(), **params)
+    assert (response.status_code, response.json()['code']) == (422, 'invalid_range')
+
+
+@pytest.mark.parametrize('params', [{'from': '0001-01-01T00:00:00Z'}, {'to': '9999-12-31T23:59:59Z'}])
+def test_first_and_last_representable_times_are_accepted(writer_token, no_suppression, params):
+    ingest(writer_token, completed_event())
+    for granularity in ('day', 'week', 'month'):
+        assert summary_ok(reader(), granularity=granularity, **params)['buckets'][0]['requests'] == 1
+
+
+def test_grouping_by_collection_with_a_collection_filter_is_rejected():
+    response = summary(reader(), group_by='collection', collection='service')
+    assert (response.status_code, response.json()['code']) == (422, 'group_by_conflict')
+    assert summary(reader(), group_by='bot', collection='service').status_code == 200
+
+
+def test_grouping_by_a_metadata_key_with_too_many_values_is_rejected(writer_token, no_suppression, monkeypatch):
+    monkeypatch.setattr(settings, 'max_group_values', 2)
+    benchmark = load_fixture('benchmark_answer')
+    benchmark.update(event_id=new_uuid(), answer_id=new_uuid(), occurred_at='2026-12-01T10:05:00Z')
+    benchmark['data']['sources'] = [
+        {**completed_event()['data']['sources'][0], 'metadata': {'tier': 'only-in-benchmarks'}}
+    ]
+    ingest(
+        writer_token,
+        *(completed_event(metadata={'tier': tier}) for tier in ('a', 'b', 'b', [])),
+        completed_event(metadata={'tier': 'not-visible'}, collection_scope=('hr',)),
+        benchmark,
+    )
+    by_tier = {'metadata_key': 'tier', 'group_by': 'metadata'}
+    assert [group['value'] for group in summary_ok(reader(), **by_tier)['groups']] == ['a', 'b']
+
+    ingest(writer_token, completed_event(metadata={'tier': 'c'}))
+    response = summary(reader(), **by_tier)
+    assert (response.status_code, response.json()['code']) == (422, 'too_many_group_values')
+    assert summary_ok(reader(), metadata_key='tier', metadata_value='c')['requests'] == 1
+    assert summary_ok(reader(), metadata_key='tier', group_by='bot')['requests'] == 5
 
 
 def test_small_groups_are_suppressed(writer_token):
@@ -827,8 +893,8 @@ def test_metadata_values_of_every_type_are_filtered_and_grouped(writer_token, mo
     assert summary_ok(reader(), metadata_key='missing', group_by='metadata')['groups'] == []
 
 
-@pytest.mark.parametrize('name', ['bot_id', 'collection', 'metadata_key', 'metadata_value'])
+@pytest.mark.parametrize('name', ['installation_id', 'bot_id', 'collection', 'metadata_key', 'metadata_value'])
 def test_nul_characters_in_filters_are_rejected(name):
     params = {'metadata_key': 'tier', name: 'a\x00b'}
-    response = summary(reader(), **params)
+    response = summary(reader(installation_id=None), **{'installation_id': INSTALLATION, **params})
     assert (response.status_code, response.json()['code']) == (422, 'invalid_filter')

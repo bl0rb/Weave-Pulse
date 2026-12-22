@@ -26,7 +26,8 @@ export function useCursorPages<T>(
   load: (cursor: string | undefined, signal: AbortSignal) => Promise<CursorPage<T>>,
 ): CursorPages<T> {
   const [position, setPosition] = useState<Position>({ key, cursors: [undefined] });
-  const cursors = position.key === key ? position.cursors : [undefined];
+  if (position.key !== key) setPosition({ key, cursors: [undefined] });
+  const { cursors } = position;
   const cursor = cursors[cursors.length - 1];
   const { data, error, loading, reload } = useResource(key === null ? null : `${key}#${cursor ?? ''}`, (signal) =>
     load(cursor, signal),

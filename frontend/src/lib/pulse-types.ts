@@ -83,6 +83,12 @@ export interface AnswerFilterQuery {
   metadata_value?: string;
 }
 
+export interface AnswerListQuery extends AnswerFilterQuery, PageQuery {
+  outcome?: Outcome;
+  rating?: Rating | 'negative';
+  scope?: 'production' | 'benchmark' | 'all';
+}
+
 export interface AnalyticsQuery extends AnswerFilterQuery {
   granularity?: Granularity;
   group_by?: GroupBy;

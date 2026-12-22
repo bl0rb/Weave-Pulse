@@ -4,13 +4,14 @@ import signal
 import threading
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import require_secure_secret_key, settings
 from app.core.db import SessionLocal
 from app.models.models import EventInbox, ProcessingJob
 from app.services.eval_runner import process_next_eval_step
+from app.services.event_validation import ERASURE_EVENT
 from app.services.projection import (
     orphan_pending_feedback,
     project_inbox_event,
@@ -36,14 +37,18 @@ def _record_failure(db: Session, job_id: int, exc: Exception) -> None:
     if job is None:
         db.rollback()
         return
+    inbox = db.get(EventInbox, job.inbox_id)
     job.attempts += 1
     job.last_error = type(exc).__name__
-    if job.attempts >= settings.job_max_attempts:
+    exhausted = job.attempts >= settings.job_max_attempts
+    if exhausted and inbox.event_name != ERASURE_EVENT:
         job.status = JOB_FAILED
         job.finished_at = now
-        db.execute(update(EventInbox).where(EventInbox.id == job.inbox_id).values(status='failed'))
+        inbox.status = 'failed'
     else:
         job.available_at = now + _retry_delay(job.attempts)
+        if exhausted:
+            logger.error('erasure %s not applied after %s attempts, retrying', inbox.event_id, job.attempts)
     db.commit()
 
 
@@ -63,10 +68,7 @@ def process_next_job(db: Session) -> bool:
     try:
         inbox = db.get(EventInbox, job.inbox_id)
         project_inbox_event(db, inbox, now)
-        job.attempts += 1
-        job.status = JOB_DONE
-        job.finished_at = now
-        job.last_error = None
+        db.delete(job)
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -75,11 +77,32 @@ def process_next_job(db: Session) -> bool:
     return True
 
 
+def reopen_failed_erasures(db: Session) -> int:
+    failed = (
+        select(EventInbox.id)
+        .join(ProcessingJob, ProcessingJob.inbox_id == EventInbox.id)
+        .where(ProcessingJob.status == JOB_FAILED, EventInbox.event_name == ERASURE_EVENT)
+    )
+    inbox_ids = list(db.scalars(failed))
+    if inbox_ids:
+        db.execute(update(EventInbox).where(EventInbox.id.in_(inbox_ids)).values(status='pending'))
+        db.execute(
+            update(ProcessingJob)
+            .where(ProcessingJob.inbox_id.in_(inbox_ids))
+            .values(status=JOB_PENDING, finished_at=None, available_at=datetime.now(timezone.utc))
+        )
+    return len(inbox_ids)
+
+
 def run_maintenance(db: Session) -> None:
+    db.execute(delete(ProcessingJob).where(ProcessingJob.status == JOB_DONE))
+    reopened = reopen_failed_erasures(db)
     orphaned = orphan_pending_feedback(db)
     purged = purge_expired_content(db)
     purged_inbox = purge_expired_inbox_content(db)
     db.commit()
+    if reopened:
+        logger.error('maintenance: reopened %s failed erasures', reopened)
     if orphaned or purged or purged_inbox:
         logger.info(
             'maintenance: orphaned_feedback=%s purged_content=%s purged_inbox_content=%s',
@@ -140,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--role', choices=sorted(ROLES), default='all')
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    require_secure_secret_key(settings)
     if args.once:
         once = {'events': run_events_once, 'eval': run_eval_once, 'all': run_once}[args.role]
         logger.info('processed %s jobs', once())

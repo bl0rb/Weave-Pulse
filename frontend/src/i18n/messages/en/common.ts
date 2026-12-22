@@ -127,6 +127,12 @@ export const common: Record<keyof typeof de, string> = {
   'error.too_large': 'The data is too large.',
   'error.golden_set_not_found': 'This version of the question set does not exist.',
   'error.golden_set_conflict': 'This version already exists with different content.',
+  'error.golden_set_in_use':
+    'A run with this version is queued or running. Please wait for it to finish or stop it.',
+  'error.too_many_group_values':
+    'This metadata key has too many different values for a breakdown. Please group differently; single values can be entered in the filter above.',
+  'error.group_by_conflict':
+    'Grouping by knowledge space is not possible while a knowledge space is set in the filter.',
   'error.run_not_found': 'This run was not found.',
   'error.run_finished': 'This run has already finished.',
   'error.run_not_completed': 'Both runs must be completed.',

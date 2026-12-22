@@ -9,17 +9,18 @@ import { Notice } from '@/components/ui/states';
 import { useI18n } from '@/i18n/provider';
 import { previousDays, writeFilters } from '@/lib/filters';
 import { pulse } from '@/lib/pulse-browser';
+import type { AnswerListQuery } from '@/lib/pulse-types';
 import { useSession } from '@/lib/session-context';
 import { useCursorPages } from '@/lib/use-cursor-pages';
 import { useFilters } from '@/lib/use-filters';
 import { useResource } from '@/lib/use-resource';
 import { GapAnswers } from './gap-answers';
 import {
+  GAP_KIND_FILTERS,
   GAP_KINDS,
   GAP_PARAM,
   gapGranularity,
   gapRows,
-  loadGapAnswers,
   parseGapKind,
   previousRange,
   type GapKind,
@@ -28,6 +29,7 @@ import { GapGroups } from './gap-groups';
 import { GapTrend } from './gap-trend';
 
 const ANSWERS_ID = 'gap-answers';
+const PAGE_SIZE = 25;
 
 export function GapsView() {
   const { t, formatDate } = useI18n();
@@ -53,8 +55,14 @@ export function GapsView() {
   const trend = useResource(analytics ? JSON.stringify([query, granularity]) : null, (signal) =>
     pulse.analyticsSummary({ ...query, granularity }, signal),
   );
-  const answers = useCursorPages(JSON.stringify([query, kind]), (cursor, signal) =>
-    loadGapAnswers(pulse.listAnswers, query, kind, cursor, signal),
+  const listQuery: AnswerListQuery = {
+    ...query,
+    ...GAP_KIND_FILTERS[kind],
+    scope: 'production',
+    limit: PAGE_SIZE,
+  };
+  const answers = useCursorPages(JSON.stringify(listQuery), (cursor, signal) =>
+    pulse.listAnswers({ ...listQuery, cursor }, signal),
   );
 
   const hrefFor = (target: string, targetKind: GapKind = kind) => {
@@ -85,7 +93,7 @@ export function GapsView() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => setFilters({ ...filters, collection: null })}
+                  onClick={() => setFilters({ collection: null })}
                 >
                   {t('gaps.groups.showAll')}
                 </Button>

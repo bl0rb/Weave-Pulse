@@ -11,7 +11,7 @@ export async function generateMetadata(): Promise<Metadata> {
 
 export default async function GoldenSetPage({ params }: { params: Promise<{ name: string; version: string }> }) {
   const { name, version } = await params;
-  if (!/^[1-9][0-9]{0,8}$/.test(version)) notFound();
+  if (!/^[1-9][0-9]{0,9}$/.test(version)) notFound();
   return (
     <BenchmarkScope scope="quality:admin">
       <GoldenSetView key={`${name}/${version}`} name={name} version={Number(version)} />

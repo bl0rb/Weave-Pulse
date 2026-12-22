@@ -1,9 +1,10 @@
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
+from types import SimpleNamespace
 
 import pytest
 
-from app.services.eval_metrics import deduplicated_ids, latency_summary, rank_metrics
+from app.services.eval_metrics import deduplicated_ids, latency_summary, rank_metrics, summarize_results
 from app.services.weave_client import parse_retry_after
 
 
@@ -53,7 +54,9 @@ def test_no_hit_gives_zero():
 
 def test_empty_hit_list_is_comparable_and_scores_zero():
     metrics = rank_metrics([], ['c'], [1])
-    assert metrics == {'comparable': True, 'ranked_ids': [], 'recall@1': 0.0, 'hit@1': 0.0, 'mrr': 0.0}
+    assert metrics == {
+        'comparable': True, 'complete': True, 'ranked_ids': [], 'recall@1': 0.0, 'hit@1': 0.0, 'mrr': 0.0,
+    }
 
 
 def test_missing_lineage_falls_back_to_document_id_and_is_not_comparable():
@@ -66,12 +69,38 @@ def test_missing_lineage_falls_back_to_document_id_and_is_not_comparable():
 
 def test_case_without_expected_lineages_has_no_rank_scores():
     metrics = rank_metrics([_hit(1, 'a')], [], [1, 3])
-    assert metrics == {'comparable': True, 'ranked_ids': ['a']}
+    assert metrics == {'comparable': True, 'complete': True, 'ranked_ids': ['a']}
 
 
-def test_ranked_ids_are_cut_at_largest_k():
+def test_ranked_ids_are_stored_uncut():
     hits = [_hit(rank, f'l{rank}') for rank in range(1, 8)]
-    assert rank_metrics(hits, ['l1'], [1, 3])['ranked_ids'] == ['l1', 'l2', 'l3']
+    assert rank_metrics(hits, ['l1'], [1, 3])['ranked_ids'] == [f'l{rank}' for rank in range(1, 8)]
+
+
+def test_truncated_list_has_no_scores_beyond_its_distinct_depth():
+    hits = [_hit(1, 'a'), _hit(2, 'a'), _hit(3, 'b')]
+    metrics = rank_metrics(hits, ['c'], [1, 2, 3], limit=3)
+    assert metrics == {
+        'comparable': True, 'complete': False, 'ranked_ids': ['a', 'b'], 'recall@1': 0.0, 'recall@2': 0.0, 'hit@1': 0.0,
+    }
+    assert rank_metrics(hits, ['c'], [1, 2, 3], limit=4)['recall@3'] == 0.0
+
+
+def test_non_comparable_cases_are_not_averaged_as_zeros():
+    cases = {index: SimpleNamespace(expected_lineage_ids=['a']) for index in range(2)}
+
+    def result(case_id, hits):
+        return SimpleNamespace(
+            case_id=case_id, status='completed', outcome_matched=None, search_latency_ms=1, chat_latency_ms=1,
+            metrics={'search': rank_metrics(hits, ['a'], [1])},
+        )
+
+    without_lineage = summarize_results([result(0, [_hit(1, None, 'x')]), result(1, [_hit(1, None, 'y')])], cases, [1])
+    assert without_lineage['search'] == {
+        **{key: {'value': None, 'n': 0} for key in ('recall@1', 'hit@1', 'mrr')}, 'comparable_cases': 0,
+    }
+    mixed = summarize_results([result(0, [_hit(1, 'a')]), result(1, [_hit(1, None, 'y')])], cases, [1])
+    assert mixed['search']['mrr'] == {'value': 1.0, 'n': 1}
 
 
 def test_latency_summary():

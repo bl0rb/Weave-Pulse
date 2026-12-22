@@ -125,6 +125,12 @@ export const common = {
   'error.too_large': 'Die Daten sind zu groß.',
   'error.golden_set_not_found': 'Diese Version des Fragensatzes gibt es nicht.',
   'error.golden_set_conflict': 'Diese Version gibt es bereits mit anderem Inhalt.',
+  'error.golden_set_in_use':
+    'Mit dieser Version läuft oder wartet gerade ein Lauf. Bitte sein Ende abwarten oder ihn stoppen.',
+  'error.too_many_group_values':
+    'Dieses Metadatum hat zu viele verschiedene Werte für eine Aufschlüsselung. Bitte anders gruppieren; einzelne Werte lassen sich oben im Filter eingeben.',
+  'error.group_by_conflict':
+    'Nach Wissensbereich lässt sich nicht gruppieren, solange ein Wissensbereich im Filter steht.',
   'error.run_not_found': 'Dieser Lauf wurde nicht gefunden.',
   'error.run_finished': 'Dieser Lauf ist bereits beendet.',
   'error.run_not_completed': 'Beide Läufe müssen abgeschlossen sein.',

@@ -1,7 +1,19 @@
 import random
+from collections import Counter
+from datetime import date, timedelta
+from itertools import combinations, product
 
 import pytest
 
+from app.services import disclosure
+from app.services.disclosure import (
+    BOT,
+    COLLECTION,
+    METADATA_KEY,
+    METADATA_VALUE,
+    PopulationDisclosure,
+    PopulationRow,
+)
 from tests.conftest import new_uuid
 from tests.test_analytics import (
     bot_failed,
@@ -227,7 +239,7 @@ def test_no_two_visible_reports_differ_by_fewer_answers_than_the_minimum(writer_
     for selection in filters:
         for window in windows:
             for granularity in ('day', 'month'):
-                for group_by in ('bot', 'collection'):
+                for group_by in ('bot',) if 'collection' in selection else ('bot', 'collection'):
                     report = summary_ok(token, **selection, **window, granularity=granularity, group_by=group_by)
                     for block in (report, *report['buckets'], *report['groups']):
                         members = visible_answers(block)
@@ -363,3 +375,180 @@ def test_quantiles_need_enough_answers_on_each_side(writer_token):
     assert summary_ok(token)['latency_ms'] == {'median': 2034, 'p95': None, 'p95_suppressed': True, 'n': 79}
     ingest(writer_token, completed_event(duration_ms=2073, ttft_ms=200))
     assert summary_ok(token)['latency_ms'] == {'median': 2034.5, 'p95': 2070, 'n': 80}
+
+
+MINIMUM = 5
+FIRST_DAY, NEXT_MONTH = date(2026, 10, 26), date(2026, 11, 9)
+KEY = (METADATA_KEY, 'key')
+
+
+def population(*groups: tuple[int, date, str, str, str | None]) -> list[PopulationRow]:
+    return [
+        PopulationRow(day, bot, frozenset(collections), None if metadata is None else frozenset(metadata))
+        for count, day, bot, collections, metadata in groups
+        for _ in range(count)
+    ]
+
+
+def matches(row: PopulationRow, conditions, start: date | None, end: date | None) -> bool:
+    values = {BOT: {row.bot}, COLLECTION: row.collections, METADATA_VALUE: row.metadata or ()}
+    values[METADATA_KEY] = () if row.metadata is None else ('key',)
+    return (
+        all(value in values[dimension] for dimension, value in conditions)
+        and (start is None or row.day >= start)
+        and (end is None or row.day < end)
+    )
+
+
+def disclosure_of(rows: list[PopulationRow]) -> PopulationDisclosure:
+    return PopulationDisclosure(Counter(rows), 'key', MINIMUM)
+
+
+EVERYTHING = ((), None, None)
+SMALL_DIFFERENCES = {
+    'overlap_with_a_wider_report': (
+        [(1, FIRST_DAY, 'A', 's', None), (4, FIRST_DAY, 'B', 's', None),
+         (4, NEXT_MONTH, 'A', 's', None), (1, NEXT_MONTH, 'B', 's', None)],
+        [(((BOT, 'B'),), None, None), ((), None, NEXT_MONTH)],
+    ),
+    'bot_and_collection_with_almost_the_same_answers': (
+        [(5, FIRST_DAY, 'A', 's', None), (5, FIRST_DAY, 'B', 'h', None), (1, FIRST_DAY, 'C', 's', None)],
+        [(((BOT, 'A'),), None, None), (((COLLECTION, 's'),), None, None)],
+    ),
+    'collection_and_metadata_value_with_almost_the_same_answers': (
+        [(5, FIRST_DAY, 'A', 'hs', 'y'), (5, FIRST_DAY, 'A', 's', 'x'), (1, FIRST_DAY, 'A', 's', 'y')],
+        [(((COLLECTION, 'h'),), None, None), ((KEY, (METADATA_VALUE, 'y')), None, None)],
+    ),
+    'metadata_value_within_one_of_two_overlapping_collections': (
+        [(3, FIRST_DAY, 'A', 'hs', 'x'), (2, FIRST_DAY, 'A', 'hs', 'y'),
+         (2, FIRST_DAY, 'A', 's', 'x'), (3, FIRST_DAY, 'A', 's', 'y')],
+        [(((COLLECTION, 'h'), KEY), None, None),
+         (((COLLECTION, 's'), KEY, (METADATA_VALUE, 'x')), None, None)],
+    ),
+    'two_collections_with_almost_the_same_answers': (
+        [(1, FIRST_DAY, 'A', 'h', None), (4, FIRST_DAY, 'A', 'l', None),
+         (4, FIRST_DAY, 'A', 'hs', None), (1, FIRST_DAY, 'A', 's', None)],
+        [(((COLLECTION, 'h'),), None, None), (((COLLECTION, 's'),), None, None)],
+    ),
+    'two_collections_that_almost_cover_the_total': (
+        [(3, FIRST_DAY, 'A', 'hl', None), (2, FIRST_DAY, 'A', 'hs', None),
+         (2, FIRST_DAY, 'A', 'l', None), (3, FIRST_DAY, 'A', 's', None)],
+        [EVERYTHING, (((COLLECTION, 'h'),), None, None), (((COLLECTION, 's'),), None, None)],
+    ),
+    'metadata_values_that_almost_cover_a_bot': (
+        [(1, FIRST_DAY, 'A', 's', None), (5, FIRST_DAY, 'A', 's', 'x'), (5, FIRST_DAY, 'A', 's', 'y')],
+        [(((BOT, 'A'),), None, None), ((KEY, (METADATA_VALUE, 'x')), None, None),
+         ((KEY, (METADATA_VALUE, 'y')), None, None)],
+    ),
+    'collection_split_by_two_bots': (
+        [(5, FIRST_DAY, 'A', 'hs', None), (1, FIRST_DAY, 'A', 'h', None), (4, FIRST_DAY, 'A', 's', None),
+         (5, FIRST_DAY, 'B', 'hs', None), (5, FIRST_DAY, 'B', 'h', None)],
+        [(((COLLECTION, 's'),), None, None), (((BOT, 'B'), (COLLECTION, 's')), None, None),
+         (((BOT, 'A'),), None, None)],
+    ),
+    'bot_and_a_slice_outside_of_it': (
+        [(5, FIRST_DAY, 'B', 'h', None), (1, FIRST_DAY, 'C', 'l', None), (5, FIRST_DAY, 'D', 's', None)],
+        [EVERYTHING, (((BOT, 'D'), (COLLECTION, 's')), None, None), (((BOT, 'B'),), None, None)],
+    ),
+    'time_window_not_available_for_the_wider_report': (
+        [(5, FIRST_DAY, 'A', 'h', None), (5, FIRST_DAY, 'A', 'hs', None), (1, FIRST_DAY, 'A', 's', None),
+         (5, NEXT_MONTH, 'A', 'h', None), (5, NEXT_MONTH, 'A', 's', None)],
+        [EVERYTHING, (((COLLECTION, 'h'),), None, None),
+         (((BOT, 'A'), (COLLECTION, 's')), NEXT_MONTH, None)],
+    ),
+    'time_window_not_available_for_the_larger_sibling': (
+        [(5, FIRST_DAY, 'A', 'h', None), (5, FIRST_DAY, 'A', 's', None), (5, NEXT_MONTH, 'A', 'hs', None),
+         (5, NEXT_MONTH, 'A', 'h', None), (1, NEXT_MONTH, 'A', 's', None)],
+        [(((BOT, 'A'),), None, None), (((BOT, 'A'), (COLLECTION, 'h')), None, None),
+         (((BOT, 'A'), (COLLECTION, 's')), None, NEXT_MONTH)],
+    ),
+}
+
+
+@pytest.mark.parametrize('name', sorted(SMALL_DIFFERENCES))
+def test_reports_that_isolate_a_few_answers_are_not_all_visible(name):
+    groups, reports = SMALL_DIFFERENCES[name]
+    rows = population(*groups)
+    first, *others = reports
+    isolated = [row for row in rows if matches(row, *first) != sum(matches(row, *other) for other in others)]
+    assert 0 < len(isolated) < MINIMUM
+    assert all(sum(matches(row, *report) for row in rows) >= MINIMUM for report in reports)
+    assert any(disclosure_of(rows).is_hidden(*report) for report in reports)
+
+
+def random_population(choice: random.Random) -> list[PopulationRow]:
+    days = [date(2026, 11, 1) + timedelta(days=choice.randint(0, 40)) for _ in range(choice.randint(1, 5))]
+    return [
+        PopulationRow(
+            choice.choice(days),
+            choice.choice('AAAABBC'),
+            frozenset(choice.sample('shl', choice.choice((1, 1, 1, 2)))),
+            None if choice.random() < 0.2 else frozenset(choice.sample('xyz', choice.choice((1, 1, 1, 2)))),
+        )
+        for _ in range(choice.randint(12, 60))
+    ]
+
+
+REQUESTABLE_CONDITIONS = [
+    (
+        *(((BOT, bot),) if bot else ()),
+        *(((COLLECTION, collection),) if collection else ()),
+        *((KEY, *((METADATA_VALUE, value) for value in values)) if values is not None else ()),
+    )
+    for bot, collection, values in product(
+        (None, *'ABC'), (None, *'shl'), (None, '', 'x', 'y', 'z', 'xy', 'xz', 'yz')
+    )
+]
+
+
+def visible_selections(rows: list[PopulationRow]) -> dict[int, tuple]:
+    days = sorted({row.day for row in rows})[1:]
+    windows = [(None, None), *((day, None) for day in days), *((None, day) for day in days), *combinations(days, 2)]
+    members = {
+        report: sum(1 << index for index, row in enumerate(rows) if matches(row, *report))
+        for report in (
+            *(((condition,), None, None) for conditions in REQUESTABLE_CONDITIONS for condition in conditions),
+            *(((), *window) for window in windows),
+        )
+    }
+    subject = disclosure_of(rows)
+    visible = {}
+    for conditions, window in product(REQUESTABLE_CONDITIONS, windows):
+        selected = members[(), *window]
+        for condition in conditions:
+            selected &= members[(condition,), None, None]
+        if selected and selected not in visible and not subject.is_hidden(conditions, *window):
+            visible[selected] = (conditions, *window)
+    return visible
+
+
+def test_no_pair_of_visible_reports_differs_by_a_few_answers():
+    pairs = 0
+    for seed in range(400):
+        visible = visible_selections(random_population(random.Random(seed)))
+        for first, second in combinations(visible, 2):
+            pairs += 1
+            assert (first ^ second).bit_count() >= MINIMUM, (seed, visible[first], visible[second])
+    assert pairs > 5000
+
+
+def test_week_boundaries_are_preferred_over_more_day_boundaries():
+    thursday, friday, monday, tuesday = (date(2026, 11, day) for day in (5, 6, 9, 10))
+    subject = disclosure_of(population(
+        *((count, day, 'A', 's', None) for count, day in ((5, thursday), (3, friday), (3, monday), (5, tuesday)))
+    ))
+    assert not subject.is_hidden((), monday, None) and not subject.is_hidden((), None, monday)
+    assert subject.is_hidden((), friday, None) and subject.is_hidden((), tuesday, None)
+
+
+def test_values_beyond_the_time_cut_limit_are_only_visible_for_the_whole_time(monkeypatch):
+    rows = population(*((count, day, bot, 's', None) for bot, count in (('A', 9), ('B', 7))
+                        for day in (FIRST_DAY, NEXT_MONTH)))
+
+    def visible(bot: str) -> list[bool]:
+        subject = disclosure_of(rows)
+        return [not subject.is_hidden(((BOT, bot),), start, None) for start in (None, NEXT_MONTH)]
+
+    assert (visible('A'), visible('B')) == ([True, True], [True, True])
+    monkeypatch.setattr(disclosure, 'MAX_VALUES_WITH_TIME_CUTS', 1)
+    assert (visible('A'), visible('B')) == ([True, True], [True, False])

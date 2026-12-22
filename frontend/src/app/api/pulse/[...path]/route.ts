@@ -1,17 +1,17 @@
 import type { NextRequest, NextResponse } from 'next/server';
 import { errorFromBody, PulseApiError } from '@/lib/pulse-error';
 import { sessionCookieName } from '@/lib/request-origin';
-import { isProxiedRoute } from '@/server/proxy-routes';
+import { isProxiedRoute, type ProxiedMethod } from '@/server/proxy-routes';
 import { fetchPulse } from '@/server/pulse-server';
 import { readLimitedBody } from '@/server/request-body';
 import { rejectUntrustedMutation } from '@/server/request-guard';
-import { dataJson, errorJson } from '@/server/responses';
+import { dataJson, emptyResponse, errorJson } from '@/server/responses';
 import { clearSessionCookie, openSession } from '@/server/session-cookie';
 
 const PREFIX = '/api/pulse';
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
-async function relay(request: NextRequest, method: 'GET' | 'POST'): Promise<NextResponse> {
+async function forward(request: NextRequest, method: ProxiedMethod): Promise<NextResponse> {
   const path = request.nextUrl.pathname.slice(PREFIX.length);
   if (!isProxiedRoute(method, path)) return errorJson(404, 'unknown_route');
 
@@ -33,7 +33,11 @@ async function relay(request: NextRequest, method: 'GET' | 'POST'): Promise<Next
     throw error;
   }
 
-  const payload: unknown = await upstream.json().catch(() => undefined);
+  if (upstream.status === 204) return emptyResponse(204);
+  const payload: unknown = await upstream.json().catch((error: unknown) => {
+    if (request.signal.aborted) throw error;
+    return undefined;
+  });
   if (upstream.ok) return payload === undefined ? errorJson(502, 'unexpected') : dataJson(payload, upstream.status);
 
   const failure = errorFromBody(upstream.status, payload);
@@ -42,10 +46,23 @@ async function relay(request: NextRequest, method: 'GET' | 'POST'): Promise<Next
   return response;
 }
 
+async function relay(request: NextRequest, method: ProxiedMethod): Promise<NextResponse> {
+  try {
+    return await forward(request, method);
+  } catch (error) {
+    if (request.signal.aborted) return emptyResponse(499);
+    throw error;
+  }
+}
+
 export async function GET(request: NextRequest): Promise<NextResponse> {
   return relay(request, 'GET');
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
   return rejectUntrustedMutation(request) ?? relay(request, 'POST');
+}
+
+export async function DELETE(request: NextRequest): Promise<NextResponse> {
+  return rejectUntrustedMutation(request) ?? relay(request, 'DELETE');
 }

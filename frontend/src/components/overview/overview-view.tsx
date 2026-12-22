@@ -5,11 +5,13 @@ import { RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { FilterBar, SelectFilter } from '@/components/ui/filter-bar';
 import { Page, Panel } from '@/components/ui/page';
-import { EmptyState, ErrorState, LoadingState } from '@/components/ui/states';
+import { EmptyState, ErrorState, LoadingState, Notice } from '@/components/ui/states';
 import { hasMessage } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
+import { describeError } from '@/lib/describe-error';
 import { defaultGranularity } from '@/lib/filters';
 import { pulse } from '@/lib/pulse-browser';
+import { PulseApiError } from '@/lib/pulse-error';
 import type { AnalyticsQuery, AnalyticsSummary, GroupBy } from '@/lib/pulse-types';
 import { useFilters } from '@/lib/use-filters';
 import { useResource } from '@/lib/use-resource';
@@ -19,8 +21,6 @@ import { KpiSection } from './kpi-section';
 import { availableGranularities } from './metrics';
 import { TrendSection } from './trend-section';
 import { useBotOptions } from './use-bot-options';
-
-const GROUP_OPTIONS: readonly GroupBy[] = ['bot', 'collection', 'metadata'];
 
 function SummaryStatus({ summary }: { summary: AnalyticsSummary }) {
   const { t, formatDateTime } = useI18n();
@@ -42,15 +42,17 @@ function SummaryStatus({ summary }: { summary: AnalyticsSummary }) {
 export function OverviewView() {
   const { t } = useI18n();
   const params = useSearchParams();
-  const { filters, query, setFilters, setParam, resetFilters } = useFilters();
+  const { filters, query, setFilters, setParam, resetFilters, refreshDay } = useFilters();
 
   const granularities = availableGranularities(filters);
   const automatic = defaultGranularity(filters);
   const chosen = granularities.find((option) => option === params.get('granularity')) ?? null;
-  const groupBy =
-    GROUP_OPTIONS.find(
-      (option) => option === params.get('group') && (option !== 'metadata' || filters.metadataKey !== null),
-    ) ?? 'bot';
+  const groupOptions: GroupBy[] = [
+    'bot',
+    ...(filters.collection === null ? (['collection'] as const) : []),
+    ...(filters.metadataKey === null ? [] : (['metadata'] as const)),
+  ];
+  const groupBy = groupOptions.find((option) => option === params.get('group')) ?? 'bot';
 
   const request: AnalyticsQuery = { ...query, granularity: chosen ?? automatic, group_by: groupBy };
   const { data, error, loading, reload } = useResource(JSON.stringify(request), (signal) =>
@@ -58,6 +60,11 @@ export function OverviewView() {
   );
 
   const botOptions = useBotOptions(query);
+  const refresh = () => {
+    refreshDay();
+    reload();
+  };
+  const tooManyGroups = error instanceof PulseApiError && error.code === 'too_many_group_values';
 
   const summary = error ? undefined : data;
   return (
@@ -65,7 +72,7 @@ export function OverviewView() {
       title={t('overview.title')}
       description={t('overview.description')}
       actions={
-        <Button type="button" variant="outline" onClick={reload} disabled={loading}>
+        <Button type="button" variant="outline" onClick={refresh} disabled={loading}>
           <RefreshCw size={15} aria-hidden="true" />
           {t('overview.refresh')}
         </Button>
@@ -80,8 +87,19 @@ export function OverviewView() {
           onChange={(value) => setParam('granularity', value)}
         />
       </FilterBar>
-      {error ? (
-        <ErrorState error={error} onRetry={reload} />
+      {tooManyGroups ? (
+        <Notice
+          tone="error"
+          action={
+            <Button type="button" variant="outline" size="sm" onClick={() => setParam('group', null)}>
+              {t('overview.groups.useBot')}
+            </Button>
+          }
+        >
+          {describeError(error, t)}
+        </Notice>
+      ) : error ? (
+        <ErrorState error={error} onRetry={refresh} />
       ) : (
         <div
           className={`grid grid-cols-1 gap-[var(--portal-gap)] ${loading && summary ? 'pulse-table-busy' : ''}`}
@@ -105,6 +123,8 @@ export function OverviewView() {
               <GroupSection
                 summary={summary}
                 groupBy={groupBy}
+                options={groupOptions}
+                collectionFiltered={filters.collection !== null}
                 metadataKey={filters.metadataKey}
                 onGroupByChange={(value) => setParam('group', value === 'bot' ? null : value)}
               />

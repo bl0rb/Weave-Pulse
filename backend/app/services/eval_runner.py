@@ -10,17 +10,19 @@ from datetime import datetime, timezone
 
 import httpx
 from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.auth import Principal
 from app.core.config import settings
 from app.models.models import EvalResult, EvalRun, EvalRunCollection, EvalTarget, GoldenSet, GoldenSetCase
-from app.services.eval_compare import DEFAULT_MIN_COVERAGE, compare_runs
+from app.services.eval_compare import DEFAULT_MIN_COVERAGE, compare_runs, unmeasured
 from app.services.eval_metrics import rank_metrics, summarize_results, summarize_versions
 from app.services.projection import mark_benchmark_answers
 from app.services.weave_client import (
     BENCHMARK_PURPOSE,
     DEFAULT_TIMEOUT_SECONDS,
+    SEARCH_CANDIDATES,
     WeaveAuthFailed,
     WeaveBenchmarkUnsupported,
     WeaveClient,
@@ -28,6 +30,7 @@ from app.services.weave_client import (
     WeaveInvalidResponse,
     WeaveRejected,
     WeaveRetryable,
+    WeaveUnavailable,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,6 +50,8 @@ DEFAULT_MIN_INTERVAL_SECONDS = 0.5
 DEFAULT_RETRY_DELAY_SECONDS = 5.0
 MAX_RETRY_DELAY_SECONDS = 300.0
 MAX_CASE_RETRIES = 5
+MAX_CONSECUTIVE_UNAVAILABLE_CASES = 3
+NOTHING_MEASURED = 'nothing_measured'
 EVAL_LOCK_CLASS = 0x45564C
 NONE_COLLECTION = '__none__'
 
@@ -234,6 +239,10 @@ def _finalize(db: Session, run: EvalRun, golden_set: GoldenSet, now: datetime) -
     results = run_results(db, run.id)
     run.metrics = summarize_results(results, {case.id: case for case in golden_set.cases}, golden_set.k_values)
     run.versions = summarize_versions(results)
+    if all(unmeasured(result) for result in results):
+        unreachable = all(result.error == WeaveUnavailable.code for result in results)
+        _finish(run, FAILED, now, WeaveUnavailable.code if unreachable else NOTHING_MEASURED)
+        return
     if run.baseline_id is not None:
         baseline = db.get(EvalRun, run.baseline_id)
         if baseline is not None and baseline.status == COMPLETED:
@@ -251,6 +260,7 @@ def _measure(
     run: EvalRun, golden_set: GoldenSet, case: GoldenSetCase, target: Target, state: TargetState
 ) -> EvalResult:
     k_values = golden_set.k_values
+    final_k = min(max(k_values), SEARCH_CANDIDATES)
     metrics: dict = {}
     versions: dict = {'bot_id': run.bot_id}
     errors: list[str] = []
@@ -267,7 +277,7 @@ def _measure(
     ) as client:
         _pace(state, target.min_interval_seconds)
         try:
-            search = client.search(case.question, top_k=max(k_values), run_id=run.id, query_id=case.query_id)
+            search = client.search(case.question, final_k=final_k, run_id=run.id, query_id=case.query_id)
         except (WeaveRejected, WeaveInvalidResponse) as exc:
             search_purpose = exc.purpose
             errors.append(_error_code('search', exc))
@@ -275,7 +285,9 @@ def _measure(
             search_purpose = search.purpose
             result.search_hits = search.hits
             result.search_latency_ms = search.latency_ms
-            metrics['search'] = rank_metrics(search.hits, case.expected_lineage_ids, k_values)
+            metrics['search'] = rank_metrics(
+                search.hits, case.expected_lineage_ids, k_values, limit=final_k
+            )
             versions.update(search.versions)
         marked = search_purpose == BENCHMARK_PURPOSE
         if not marked and not target.allow_unmarked:
@@ -348,6 +360,35 @@ def _failed_result(run: EvalRun, case: GoldenSetCase, exc: WeaveRetryable) -> Ev
     )
 
 
+def _target_unreachable(db: Session, run_id: uuid.UUID) -> bool:
+    latest = list(db.scalars(
+        select(EvalResult.error)
+        .where(EvalResult.run_id == run_id)
+        .order_by(EvalResult.id.desc())
+        .limit(MAX_CONSECUTIVE_UNAVAILABLE_CASES)
+    ))
+    return latest == [WeaveUnavailable.code] * MAX_CONSECUTIVE_UNAVAILABLE_CASES
+
+
+def _store_result(db: Session, run: EvalRun, result: EvalResult) -> None:
+    run_id, case_id = run.id, result.case_id
+    try:
+        _set_case_attempts(run, case_id, None)
+        db.add(result)
+        db.flush()
+        add_run_collections(db, run_id, result_collections(result))
+        if result.answer_id is not None:
+            mark_benchmark_answers(db, run.tenant_id, run.installation_id, [result.answer_id])
+        if _target_unreachable(db, run_id):
+            _finish(run, FAILED, utcnow(), WeaveUnavailable.code)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        stored = select(EvalResult.id).where(EvalResult.run_id == run_id, EvalResult.case_id == case_id)
+        if db.scalar(stored) is None:
+            raise
+
+
 def _step(db: Session, run_id: uuid.UUID, state: TargetState) -> bool:
     db.expire_all()
     run = db.get(EvalRun, run_id)
@@ -400,12 +441,7 @@ def _step(db: Session, run_id: uuid.UUID, state: TargetState) -> bool:
         _finish(run, FAILED, utcnow(), exc.code)
         db.commit()
         return True
-    _set_case_attempts(run, case.id, None)
-    db.add(result)
-    add_run_collections(db, run.id, result_collections(result))
-    if result.answer_id is not None:
-        mark_benchmark_answers(db, run.tenant_id, run.installation_id, [result.answer_id])
-    db.commit()
+    _store_result(db, run, result)
     return True
 
 
@@ -428,6 +464,9 @@ def _step_installation(db: Session, installation_id: str) -> bool:
     for run_id in run_ids:
         try:
             worked = _step(db, run_id, state)
+        except (OperationalError, InterfaceError):
+            db.rollback()
+            raise
         except Exception:
             logger.exception('eval run %s failed', run_id)
             _fail_after_error(db, run_id)
@@ -443,9 +482,12 @@ def process_next_eval_step(db: Session) -> bool:
     blocked = select(EvalTarget.installation_id).where(EvalTarget.blocked_until > _moment(clock()))
     installation_ids = list(db.scalars(
         select(EvalRun.installation_id)
+        .outerjoin(EvalTarget, EvalTarget.installation_id == EvalRun.installation_id)
         .where(EvalRun.status.in_(ACTIVE_STATUSES), EvalRun.installation_id.not_in(blocked))
-        .group_by(EvalRun.installation_id)
-        .order_by(func.min(EvalRun.created_at), EvalRun.installation_id)
+        .group_by(EvalRun.installation_id, EvalTarget.last_request_at)
+        .order_by(
+            EvalTarget.last_request_at.asc().nulls_first(), func.min(EvalRun.created_at), EvalRun.installation_id
+        )
     ))
     db.rollback()
     for installation_id in installation_ids:

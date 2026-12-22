@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { axisTicks, lineSegments } from './chart-scale';
-import { defaultGranularity, filterQuery, parseFilters, presetDays, previousDays, writeFilters } from './filters';
+import { changeFilters, defaultGranularity, filterQuery, parseFilters, presetDays, previousDays, writeFilters } from './filters';
 import { formatters } from './format';
-import { errorFromBody } from './pulse-error';
+import { errorFromBody, readPulseResponse } from './pulse-error';
 import { withQuery } from './pulse-api';
 import { safeReturnTo } from './return-to';
 import { canView, landingPath } from './scopes';
@@ -53,6 +53,15 @@ describe('filters', () => {
     expect(parse('range=custom&from=2026-02-31&to=2026-12-01').range).toBe('last-3-months');
     expect(parse('installation=other').installationId).toBe('weave-a');
     expect(parse('metaValue=x').metadataValue).toBeNull();
+  });
+
+  it('moves the other end of a range and drops a value without its key', () => {
+    const custom = parse('range=custom&from=2026-10-01&to=2026-10-15&meta=tags&metaValue=x');
+    expect(changeFilters(custom, { from: '2026-11-01' })).toEqual({ ...custom, from: '2026-11-01', to: '2026-11-01' });
+    expect(changeFilters(custom, { to: '2026-09-20' })).toEqual({ ...custom, from: '2026-09-20', to: '2026-09-20' });
+    expect(changeFilters(custom, { to: '2026-10-20' })).toEqual({ ...custom, to: '2026-10-20' });
+    const written = writeFilters(new URLSearchParams(), changeFilters(custom, { metadataKey: null }), CONTEXT);
+    expect(written.has('metaValue')).toBe(false);
   });
 
   it('chooses a granularity by range length', () => {
@@ -120,6 +129,10 @@ describe('requests', () => {
   it('omits empty query values', () => {
     expect(withQuery('/answers', { bot_id: 'a b', cursor: undefined, collection: '', include: false })).toBe('/answers?bot_id=a+b&include=false');
     expect(withQuery('/me')).toBe('/me');
+  });
+
+  it('accepts an empty answer', async () => {
+    expect(await readPulseResponse(new Response(null, { status: 204 }))).toBeUndefined();
   });
 
   it('derives an error code when the body has none', () => {

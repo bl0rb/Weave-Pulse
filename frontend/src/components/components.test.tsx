@@ -14,6 +14,7 @@ import { ScopeGate, ViewGate } from './shell/view-gate';
 import { StateBadge } from './ui/badge';
 import { BarList, TimeSeriesChart } from './ui/chart';
 import { PagedTable } from './ui/data-table';
+import { Dialog } from './ui/dialog';
 import { FilterBar } from './ui/filter-bar';
 import { KpiCard } from './ui/kpi-card';
 
@@ -290,6 +291,42 @@ describe('PagedTable', () => {
   });
 });
 
+describe('Dialog', () => {
+  const open = () => {
+    const onClose = vi.fn();
+    HTMLDialogElement.prototype.showModal = function () {
+      this.open = true;
+    };
+    HTMLDialogElement.prototype.close = function () {
+      this.open = false;
+    };
+    render(
+      <Dialog title="Hochladen" onClose={onClose}>
+        <input type="file" aria-label="Datei" />
+      </Dialog>,
+    );
+    return { onClose, dialog: screen.getByRole('dialog'), input: screen.getByLabelText('Datei') };
+  };
+
+  it('closes on Escape but not when the file picker is cancelled', () => {
+    const { onClose, dialog, input } = open();
+    fireEvent(input, new Event('cancel', { bubbles: true }));
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent(dialog, new Event('cancel', { cancelable: true }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes on a backdrop click but not when a selection ends there', () => {
+    const { onClose, dialog, input } = open();
+    fireEvent.pointerDown(input);
+    fireEvent.click(dialog);
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.pointerDown(dialog);
+    fireEvent.click(dialog);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('FilterBar', () => {
   const filters: Filters = {
     installationId: 'a',
@@ -306,19 +343,19 @@ describe('FilterBar', () => {
     const onChange = vi.fn();
     withSession(<FilterBar filters={filters} onChange={onChange} onReset={() => {}} />, { installations: ['a', 'b'] });
     fireEvent.change(screen.getByLabelText('Wissensbereich'), { target: { value: 'billing' } });
-    expect(onChange).toHaveBeenLastCalledWith({ ...filters, collection: 'billing' });
+    expect(onChange).toHaveBeenLastCalledWith({ collection: 'billing' });
     fireEvent.change(screen.getByLabelText('Installation'), { target: { value: 'b' } });
-    expect(onChange).toHaveBeenLastCalledWith({ ...filters, installationId: 'b' });
+    expect(onChange).toHaveBeenLastCalledWith({ installationId: 'b' });
     const bot = screen.getByLabelText('Bot-ID (exakt)');
     fireEvent.change(bot, { target: { value: ' service ' } });
     expect(onChange).toHaveBeenCalledTimes(2);
     fireEvent.keyDown(bot, { key: 'Enter' });
-    expect(onChange).toHaveBeenLastCalledWith({ ...filters, botId: 'service' });
+    expect(onChange).toHaveBeenLastCalledWith({ botId: 'service' });
     expect(screen.getByLabelText('Wert')).toHaveProperty('disabled', true);
     expect(screen.getByText('Tagesgrenzen in UTC')).toBeTruthy();
   });
 
-  it('moves the other end of a custom range instead of rejecting a date', () => {
+  it('commits only the end of a custom range that was changed', () => {
     const onChange = vi.fn();
     const custom: Filters = { ...filters, range: 'custom', from: '2026-10-01', to: '2026-10-15' };
     withSession(<FilterBar filters={custom} onChange={onChange} onReset={() => {}} botOptions={['service']} />);
@@ -328,11 +365,11 @@ describe('FilterBar', () => {
       fireEvent.blur(input);
     };
     enter('Von', '2026-11-01');
-    expect(onChange).toHaveBeenLastCalledWith({ ...custom, from: '2026-11-01', to: '2026-11-01' });
+    expect(onChange).toHaveBeenLastCalledWith({ from: '2026-11-01' });
     enter('Bis', '2026-09-20');
-    expect(onChange).toHaveBeenLastCalledWith({ ...custom, from: '2026-09-20', to: '2026-09-20' });
+    expect(onChange).toHaveBeenLastCalledWith({ to: '2026-09-20' });
     enter('Bis', '2026-10-20');
-    expect(onChange).toHaveBeenLastCalledWith({ ...custom, to: '2026-10-20' });
+    expect(onChange).toHaveBeenLastCalledWith({ to: '2026-10-20' });
     expect(within(screen.getByLabelText('Bot')).getByRole('option', { name: 'service' })).toBeTruthy();
   });
 });

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GET as relayGet, POST as relayPost } from '@/app/api/pulse/[...path]/route';
+import { DELETE as relayDelete, GET as relayGet, POST as relayPost } from '@/app/api/pulse/[...path]/route';
 import { DELETE as logout, GET as session, POST as login } from '@/app/api/session/route';
 import { openSession, sealSession } from '@/server/session-cookie';
 import { SESSION_SECRET, TOKEN, jsonResponse, makeMe } from '@/test-stubs/fixtures';
@@ -197,8 +197,12 @@ describe('relay', () => {
     ['GET', '/api/pulse/golden-sets/a%2F..%2Fevents/1'],
     ['GET', '/api/pulse/answers/'],
     ['GET', `/api/pulse/eval/runs/${RUN_ID}/cancel`],
+    ['DELETE', '/api/pulse/golden-sets'],
+    ['DELETE', '/api/pulse/golden-sets/support'],
+    ['DELETE', `/api/pulse/eval/runs/${RUN_ID}`],
+    ['DELETE', `/api/pulse/answers/${RUN_ID}`],
   ])('does not relay %s %s', async (method, path) => {
-    const response = await (method === 'GET' ? relayGet : relayPost)(call(method, path));
+    const response = await { GET: relayGet, POST: relayPost, DELETE: relayDelete }[method]!(call(method, path));
     expect(response.status).toBe(404);
     expect(upstream).not.toHaveBeenCalled();
   });
@@ -210,6 +214,70 @@ describe('relay', () => {
     const init = upstream.mock.calls[0][1];
     expect(init?.method).toBe('POST');
     expect(Buffer.from(init?.body as ArrayBuffer).toString()).toBe('{"bot_id":"b"}');
+  });
+
+  it('relays golden set versions up to the largest integer', async () => {
+    upstream.mockImplementation(async () => jsonResponse({ name: 'support' }));
+    for (const version of [1, 2026122201, 2147483647]) {
+      const response = await relayGet(call('GET', `/api/pulse/golden-sets/support/${version}`));
+      expect(response.status).toBe(200);
+      expect(upstream.mock.lastCall?.[0]).toBe(`http://pulse-api:8000/v1/golden-sets/support/${version}`);
+    }
+    expect((await relayGet(call('GET', '/api/pulse/golden-sets/support/21474836470'))).status).toBe(404);
+  });
+
+  it('deletes a golden set version and relays a refusal', async () => {
+    upstream.mockResolvedValue(new Response(null, { status: 204 }));
+    const deleted = await relayDelete(call('DELETE', '/api/pulse/golden-sets/support/2'));
+    expect(deleted.status).toBe(204);
+    expect(upstream.mock.calls[0][0]).toBe('http://pulse-api:8000/v1/golden-sets/support/2');
+    expect(upstream.mock.calls[0][1]).toMatchObject({ method: 'DELETE', body: undefined });
+    upstream.mockResolvedValue(jsonResponse({ detail: 'busy', code: 'golden_set_in_use' }, 409));
+    const refused = await relayDelete(call('DELETE', '/api/pulse/golden-sets/support/2'));
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: 'golden_set_in_use' });
+    upstream.mockResolvedValue(jsonResponse({ detail: 'Scope quality:admin required' }, 403));
+    const forbidden = await relayDelete(call('DELETE', '/api/pulse/golden-sets/support/2'));
+    expect(await forbidden.json()).toMatchObject({ code: 'scope_required' });
+  });
+
+  describe('requests cancelled by the browser', () => {
+    const cancellable = () => {
+      const controller = new AbortController();
+      const request = new NextRequest(call('GET', '/api/pulse/answers'), { signal: controller.signal });
+      return { controller, request };
+    };
+
+    it('ends quietly while the API has not answered', async () => {
+      const { controller, request } = cancellable();
+      upstream.mockImplementation(
+        (_, init) =>
+          new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))),
+      );
+      const response = relayGet(request);
+      await vi.waitFor(() => expect(upstream).toHaveBeenCalled());
+      controller.abort();
+      expect((await response).status).toBe(499);
+    });
+
+    it('ends quietly while the answer is being read', async () => {
+      const { controller, request } = cancellable();
+      upstream.mockImplementation(async () => {
+        const body = new ReadableStream({
+          pull(stream) {
+            controller.abort();
+            stream.error(new DOMException('aborted', 'AbortError'));
+          },
+        });
+        return new Response(body, { status: 200 });
+      });
+      expect((await relayGet(request)).status).toBe(499);
+    });
+
+    it('still reports other failures', async () => {
+      upstream.mockRejectedValue(new TypeError('fetch failed'));
+      expect((await relayGet(call('GET', '/api/pulse/answers'))).status).toBe(502);
+    });
   });
 
   it('requires a session and drops it when the token is no longer valid', async () => {
@@ -249,6 +317,8 @@ describe('cross-site protection', () => {
     'DELETE session': (headers) => logout(call('DELETE', '/api/session', { headers })),
     'POST pulse/[...path]': (headers) =>
       relayPost(call('POST', `/api/pulse/eval/runs/${RUN_ID}/cancel`, { headers })),
+    'DELETE pulse/[...path]': (headers) =>
+      relayDelete(call('DELETE', '/api/pulse/golden-sets/support/2', { headers })),
   };
 
   it('covers every mutating handler', () => {

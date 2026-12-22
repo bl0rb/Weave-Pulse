@@ -1,46 +1,42 @@
 'use client';
 
-import { useCallback, useMemo, useState } from 'react';
-import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { filterQuery, parseFilters, writeFilters, type Filters } from './filters';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { changeFilters, filterQuery, parseFilters, utcDay, writeFilters, type Filters } from './filters';
 import { useSession } from './session-context';
+import { useUrlParams } from './use-url-params';
 
 export function useFilters() {
-  const router = useRouter();
-  const pathname = usePathname();
-  const search = useSearchParams().toString();
+  const { search, update, set: setParam } = useUrlParams();
   const { installations } = useSession().me;
-  const [now] = useState(() => new Date());
+  const [today, setToday] = useState(() => utcDay(new Date()));
 
   const filters = useMemo(
-    () => parseFilters(new URLSearchParams(search), { now, installations }),
-    [search, now, installations],
+    () => parseFilters(new URLSearchParams(search), { now: new Date(today), installations }),
+    [search, today, installations],
   );
 
-  const setParams = useCallback(
-    (params: URLSearchParams) => {
-      const next = params.toString();
-      router.replace(next ? `${pathname}?${next}` : pathname, { scroll: false });
-    },
-    [router, pathname],
-  );
+  const refreshDay = useCallback(() => setToday(utcDay(new Date())), []);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') refreshDay();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [refreshDay]);
 
   const setFilters = useCallback(
-    (next: Filters) => setParams(writeFilters(new URLSearchParams(search), next, { installations })),
-    [setParams, search, installations],
-  );
-
-  const setParam = useCallback(
-    (name: string, value: string | null) => {
-      const params = new URLSearchParams(search);
-      if (value) params.set(name, value);
-      else params.delete(name);
-      setParams(params);
+    (change: Partial<Filters>) => {
+      refreshDay();
+      update((params) => {
+        const current = parseFilters(params, { now: new Date(), installations });
+        return writeFilters(params, changeFilters(current, change), { installations });
+      });
     },
-    [setParams, search],
+    [update, refreshDay, installations],
   );
 
-  const resetFilters = useCallback(() => setParams(new URLSearchParams()), [setParams]);
+  const resetFilters = useCallback(() => update(() => new URLSearchParams()), [update]);
   const query = useMemo(() => filterQuery(filters), [filters]);
-  return { filters, query, setFilters, setParam, resetFilters };
+  return { filters, query, setFilters, setParam, resetFilters, refreshDay };
 }

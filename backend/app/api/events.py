@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, Request, status
@@ -33,17 +34,24 @@ def media_type(request: Request) -> str:
     return request.headers.get('content-type', '').split(';', 1)[0].strip().lower()
 
 
+def body_timeout_response() -> JSONResponse:
+    return error_response(
+        503, 'body_timeout', 'Request body was not received in time', headers={'Retry-After': '5', 'Connection': 'close'}
+    )
+
+
 async def read_limited_body(request: Request, limit: int) -> bytes | None:
     declared = request.headers.get('content-length')
     if declared is not None and declared.isdigit() and int(declared) > limit:
         return None
     chunks: list[bytes] = []
     received = 0
-    async for chunk in request.stream():
-        received += len(chunk)
-        if received > limit:
-            return None
-        chunks.append(chunk)
+    async with asyncio.timeout(settings.request_body_timeout_seconds):
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > limit:
+                return None
+            chunks.append(chunk)
     return b''.join(chunks)
 
 
@@ -73,7 +81,10 @@ async def post_event(
     idempotency_key = request.headers.get(IDEMPOTENCY_HEADER, '').strip()
     if not idempotency_key:
         return error_response(400, 'missing_idempotency_key', f'{IDEMPOTENCY_HEADER} header is required')
-    body = await read_limited_body(request, settings.event_max_bytes)
+    try:
+        body = await read_limited_body(request, settings.event_max_bytes)
+    except TimeoutError:
+        return body_timeout_response()
     if body is None:
         return error_response(413, 'too_large', f'Event exceeds {settings.event_max_bytes} bytes')
     try:

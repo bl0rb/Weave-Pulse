@@ -16,6 +16,8 @@ from app.services.event_validation import EventRejected, ValidatedEvent, parse_e
 PROTOBUF = 'application/x-protobuf'
 JSON = 'application/json'
 NANOS_PER_MILLI = 1_000_000
+MAX_GZIP_MEMBERS = 100
+MAX_LOG_RECORDS = 30_000
 
 
 class UndecodableRequest(Exception):
@@ -37,7 +39,7 @@ def decompress(body: bytes, content_encoding: str | None, max_bytes: int) -> byt
     chunks: list[bytes] = []
     size = 0
     remaining = body
-    while True:
+    for _ in range(MAX_GZIP_MEMBERS):
         decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
         try:
             chunk = decompressor.decompress(remaining, max_bytes + 1 - size)
@@ -52,6 +54,7 @@ def decompress(body: bytes, content_encoding: str | None, max_bytes: int) -> byt
         remaining = decompressor.unused_data.lstrip(b'\x00')
         if not remaining:
             return b''.join(chunks)
+    raise UndecodableRequest('too many gzip members')
 
 
 def _children(container: Any, *keys: str) -> list[dict]:
@@ -152,10 +155,21 @@ def validate_record(record: LogRecord, max_event_bytes: int) -> ValidatedEvent:
     return event
 
 
-def iter_records(request: ExportLogsServiceRequest):
+def decode_records(body: bytes, content_encoding: str | None, media_type: str, max_bytes: int) -> list[LogRecord]:
+    request = parse_request(decompress(body, content_encoding, max_bytes), media_type)
+    if len(request.resource_logs) > MAX_LOG_RECORDS:
+        raise RequestTooLarge()
+    records: list[LogRecord] = []
+    scope_count = 0
     for resource_logs in request.resource_logs:
+        scope_count += len(resource_logs.scope_logs)
+        if scope_count > MAX_LOG_RECORDS:
+            raise RequestTooLarge()
         for scope_logs in resource_logs.scope_logs:
-            yield from scope_logs.log_records
+            if len(records) + len(scope_logs.log_records) > MAX_LOG_RECORDS:
+                raise RequestTooLarge()
+            records.extend(scope_logs.log_records)
+    return records
 
 
 def build_response(rejected: int, error_message: str, media_type: str) -> bytes:

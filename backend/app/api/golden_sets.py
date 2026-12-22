@@ -1,20 +1,23 @@
 import hashlib
+import re
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
-from sqlalchemy import and_, func, or_, select
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.events import error_response
 from app.core.auth import Principal, require_scope
 from app.core.db import get_db
-from app.models.models import GoldenSet, GoldenSetCase
+from app.models.models import EvalResult, EvalRun, EvalRunCollection, GoldenSet, GoldenSetCase
 from app.services.access import utc_iso
+from app.services.eval_compare import INCONCLUSIVE
 from app.services.eval_metrics import DEFAULT_K_VALUES
 from app.services.eval_pagination import InvalidCursor, decode_cursor, encode_cursor
+from app.services.eval_runner import ACTIVE_STATUSES
 from app.services.event_validation import canonical_json
 
 router = APIRouter()
@@ -22,13 +25,26 @@ router = APIRouter()
 NAME_PATTERN = r'^[A-Za-z0-9][A-Za-z0-9._-]*$'
 MAX_CASES = 2000
 MAX_K = 50
+MAX_VERSION = 2147483647
 
+
+def _storable(value: str) -> str:
+    if '\x00' in value:
+        raise ValueError('must not contain NUL characters')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError('must not contain unpaired surrogates') from None
+    return value
+
+
+StorableText = Annotated[str, AfterValidator(_storable)]
 Name = Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=NAME_PATTERN)]
 QueryId = Annotated[str, StringConstraints(min_length=1, max_length=200, pattern=NAME_PATTERN)]
-LineageId = Annotated[str, StringConstraints(min_length=1, max_length=200)]
-Fact = Annotated[str, StringConstraints(min_length=1, max_length=2000)]
-LabelKey = Annotated[str, StringConstraints(min_length=1, max_length=100)]
-LabelValue = Annotated[str, StringConstraints(min_length=1, max_length=200)]
+LineageId = Annotated[StorableText, StringConstraints(min_length=1, max_length=200)]
+Fact = Annotated[StorableText, StringConstraints(min_length=1, max_length=2000)]
+LabelKey = Annotated[StorableText, StringConstraints(min_length=1, max_length=100)]
+LabelValue = Annotated[StorableText, StringConstraints(min_length=1, max_length=200)]
 Outcome = Literal['answered', 'clarify', 'no_context', 'refused', 'other']
 
 
@@ -36,7 +52,7 @@ class GoldenCase(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     query_id: QueryId
-    question: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
+    question: Annotated[StorableText, StringConstraints(min_length=1, max_length=2000)]
     expected_outcome: Outcome | None = None
     expected_lineage_ids: list[LineageId] = Field(default_factory=list, max_length=100)
     required_facts: list[Fact] = Field(default_factory=list, max_length=50)
@@ -61,7 +77,7 @@ class GoldenSetCreate(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     name: Name
-    version: int = Field(ge=1)
+    version: int = Field(ge=1, le=MAX_VERSION)
     k_values: list[int] = Field(default_factory=lambda: list(DEFAULT_K_VALUES), min_length=1, max_length=10)
     cases: list[GoldenCase] = Field(min_length=1, max_length=MAX_CASES)
 
@@ -124,10 +140,28 @@ def golden_set_view(golden_set: GoldenSet, *, with_cases: bool, case_count: int 
     return view
 
 
-def find_golden_set(db: Session, tenant_id: str, name: str, version: int) -> GoldenSet | None:
-    return db.scalar(
-        select(GoldenSet).where(GoldenSet.tenant_id == tenant_id, GoldenSet.name == name, GoldenSet.version == version)
+def find_golden_set(
+    db: Session, tenant_id: str, name: str, version: int, *, for_update: bool = False
+) -> GoldenSet | None:
+    if not 1 <= version <= MAX_VERSION:
+        return None
+    query = select(GoldenSet).where(
+        GoldenSet.tenant_id == tenant_id, GoldenSet.name == name, GoldenSet.version == version
     )
+    return db.scalar(query.with_for_update() if for_update else query)
+
+
+def golden_set_not_found() -> JSONResponse:
+    return error_response(404, 'golden_set_not_found', 'Golden set version not found')
+
+
+def _decode_list_cursor(cursor: str) -> tuple[str, int]:
+    name, version = decode_cursor(cursor, 2)
+    if not isinstance(name, str) or not re.fullmatch(NAME_PATTERN, name):
+        raise InvalidCursor('invalid cursor')
+    if type(version) is not int or not 1 <= version <= MAX_VERSION:
+        raise InvalidCursor('invalid cursor')
+    return name, version
 
 
 def _existing_response(existing: GoldenSet, content_hash: str) -> JSONResponse:
@@ -194,10 +228,8 @@ def list_golden_sets(
         query = query.where(GoldenSet.name == name)
     if cursor:
         try:
-            after_name, after_version = decode_cursor(cursor, 2)
+            after_name, after_version = _decode_list_cursor(cursor)
         except InvalidCursor:
-            return error_response(400, 'invalid_cursor', 'Invalid cursor')
-        if not isinstance(after_name, str) or not isinstance(after_version, int):
             return error_response(400, 'invalid_cursor', 'Invalid cursor')
         query = query.where(
             or_(
@@ -228,5 +260,38 @@ def get_golden_set(
 ):
     golden_set = find_golden_set(db, principal.tenant_id, name, version)
     if golden_set is None:
-        return error_response(404, 'golden_set_not_found', 'Golden set version not found')
+        return golden_set_not_found()
     return golden_set_view(golden_set, with_cases=True)
+
+
+@router.delete('/v1/golden-sets/{name}/{version}', status_code=status.HTTP_204_NO_CONTENT)
+def delete_golden_set(
+    name: Name,
+    version: int,
+    principal: Principal = Depends(require_scope('quality:admin')),
+    db: Session = Depends(get_db),
+):
+    golden_set = find_golden_set(db, principal.tenant_id, name, version, for_update=True)
+    if golden_set is None:
+        return golden_set_not_found()
+    in_use = select(EvalRun.id).where(EvalRun.golden_set_id == golden_set.id, EvalRun.status.in_(ACTIVE_STATUSES))
+    if db.scalar(in_use.limit(1)) is not None:
+        return error_response(409, 'golden_set_in_use', 'A run of this golden set version is queued or running')
+    db.execute(select(EvalRun.id).where(EvalRun.golden_set_id == golden_set.id).with_for_update())
+    run_ids = select(EvalRun.id).where(EvalRun.golden_set_id == golden_set.id).scalar_subquery()
+    without_sync = {'synchronize_session': False}
+    dependent = update(EvalRun).where(EvalRun.baseline_id.in_(run_ids))
+    db.execute(
+        dependent.where(EvalRun.status.in_(ACTIVE_STATUSES)).values(result=INCONCLUSIVE), execution_options=without_sync
+    )
+    for statement in (
+        dependent.values(baseline_id=None),
+        delete(EvalResult).where(EvalResult.run_id.in_(run_ids)),
+        delete(EvalRunCollection).where(EvalRunCollection.run_id.in_(run_ids)),
+        delete(EvalRun).where(EvalRun.golden_set_id == golden_set.id),
+        delete(GoldenSetCase).where(GoldenSetCase.golden_set_id == golden_set.id),
+        delete(GoldenSet).where(GoldenSet.id == golden_set.id),
+    ):
+        db.execute(statement, execution_options=without_sync)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

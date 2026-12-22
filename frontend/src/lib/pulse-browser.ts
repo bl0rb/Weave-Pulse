@@ -9,13 +9,13 @@ export function loginUrl(reason?: 'expired'): string {
 }
 
 async function browserRequest<T>(path: string, init: PulseRequestInit = {}): Promise<T> {
-  const mutation = init.method === 'POST';
+  const method = init.method ?? 'GET';
   let response: Response;
   try {
     response = await fetch(`/api/pulse${path}`, {
-      method: init.method ?? 'GET',
-      headers: mutation ? { 'Content-Type': 'application/json' } : undefined,
-      body: mutation ? JSON.stringify(init.body ?? {}) : undefined,
+      method,
+      headers: method !== 'GET' ? { 'Content-Type': 'application/json' } : undefined,
+      body: method === 'POST' ? JSON.stringify(init.body ?? {}) : undefined,
       signal: init.signal,
       cache: 'no-store',
       credentials: 'same-origin',

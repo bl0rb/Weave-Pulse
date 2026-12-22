@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session
 
 from app.core.crypto import encrypt_content
@@ -67,7 +68,11 @@ def ingest_event(db: Session, event: ValidatedEvent, *, transport: str) -> Inges
         .on_conflict_do_nothing(index_elements=['tenant_id', 'installation_id', 'event_id'])
         .returning(EventInbox.id)
     )
-    inbox_id = db.execute(statement).scalar_one_or_none()
+    try:
+        inbox_id = db.execute(statement).scalar_one_or_none()
+    except DataError:
+        db.rollback()
+        raise EventRejected(422, 'schema_invalid', '$: contains a value that cannot be stored') from None
     if inbox_id is None:
         stored_hash = db.scalar(
             select(EventInbox.content_hash).where(

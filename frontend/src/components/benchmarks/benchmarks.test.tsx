@@ -24,6 +24,7 @@ const api = vi.hoisted(() => ({
   listGoldenSets: vi.fn(),
   getGoldenSet: vi.fn(),
   createGoldenSet: vi.fn(),
+  deleteGoldenSet: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({
@@ -345,7 +346,7 @@ describe('golden set upload', () => {
 });
 
 describe('GoldenSetView', () => {
-  it('shows the cases with their expectations', async () => {
+  beforeEach(() => {
     api.getGoldenSet.mockResolvedValue({
       id: '1',
       name: 'support',
@@ -366,9 +367,42 @@ describe('GoldenSetView', () => {
         },
       ],
     });
+  });
+
+  it('shows the cases with their expectations', async () => {
     show(<GoldenSetView name="support" version={2} />);
     const row = within((await screen.findByText('Wie geht das?')).closest('tr') as HTMLElement);
     for (const text of ['Rückfrage', 'doc-a', 'Frist 14 Tage', 'topic: account']) expect(row.getByText(text)).toBeTruthy();
+  });
+
+  it('names what is deleted, asks first and returns to the overview', async () => {
+    api.deleteGoldenSet.mockResolvedValue(undefined);
+    show(<GoldenSetView name="support" version={2} />);
+    await screen.findByText('Wie geht das?');
+    fireEvent.click(screen.getByRole('button', { name: 'Fragensatz löschen' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Fragensatz support v2 löschen?' }));
+    expect(dialog.getByText('einer Frage und ihrer Erwartung')).toBeTruthy();
+    expect(dialog.getByText('allen Läufen mit dieser Version und ihren Ergebnissen')).toBeTruthy();
+    expect(api.deleteGoldenSet).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole('button', { name: 'Endgültig löschen' }));
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith('/benchmarks'));
+    expect(api.deleteGoldenSet).toHaveBeenCalledWith('support', 2);
+  });
+
+  it('stays on the page when a run still uses the version', async () => {
+    api.deleteGoldenSet.mockRejectedValue(new PulseApiError(409, 'golden_set_in_use'));
+    show(<GoldenSetView name="support" version={2} />);
+    await screen.findByText('Wie geht das?');
+    fireEvent.click(screen.getByRole('button', { name: 'Fragensatz löschen' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Endgültig löschen' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('läuft oder wartet gerade ein Lauf');
+    expect(navigation.replace).not.toHaveBeenCalled();
+  });
+
+  it('hides deletion without quality:admin', async () => {
+    show(<GoldenSetView name="support" version={2} />, { scopes: ['eval:run'] });
+    await screen.findByText('Wie geht das?');
+    expect(screen.queryByRole('button', { name: 'Fragensatz löschen' })).toBeNull();
   });
 });
 
@@ -436,6 +470,25 @@ describe('RunView', () => {
     api.getRun.mockResolvedValue(detail({ result: 'inconclusive', baseline_id: BASELINE_ID }));
     show(<RunView runId={RUN_ID} />);
     expect(await screen.findByText(/Vergleichslauf ist nicht mehr verfügbar/)).toBeTruthy();
+    cleanup();
+    api.getRun.mockResolvedValue(detail({ status: 'failed', error: 'weave_unavailable', ...UNFINISHED }));
+    show(<RunView runId={RUN_ID} />);
+    expect((await screen.findByRole('alert')).textContent).toContain('Weave war nicht erreichbar');
+  });
+
+  it('keeps the stored comparison of a deleted baseline without linking to it', async () => {
+    api.getRun.mockResolvedValue(detail({ result: 'pass', baseline_id: null, comparison: comparison({ result: 'pass' }) }));
+    show(<RunView runId={RUN_ID} />);
+    expect(await screen.findByText('Bestanden')).toBeTruthy();
+    expect(screen.getByText('Gelöscht')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Vergleich je Frage öffnen' })).toBeNull();
+    cleanup();
+    api.getRun.mockResolvedValue(
+      detail({ result: 'pass', baseline_id: BASELINE_ID, comparison: comparison({ result: 'pass' }) }),
+    );
+    show(<RunView runId={RUN_ID} />);
+    const link = await screen.findByRole('link', { name: 'Vergleich je Frage öffnen' });
+    expect(link.getAttribute('href')).toContain(`baseline_id=${BASELINE_ID}`);
   });
 });
 
@@ -466,6 +519,19 @@ describe('CompareView', () => {
     const dialog = within(screen.getByRole('dialog'));
     expect(within(dialog.getByRole('list', { name: 'Chat-Kontext: Dieser Lauf' })).getByText('vorher Rang 1')).toBeTruthy();
     expect(dialog.getByText('entfallen')).toBeTruthy();
+  });
+
+  it('explains cases without an expectation and unchecked required facts', async () => {
+    api.getRun.mockResolvedValue(detail({ baseline_id: BASELINE_ID }));
+    api.compareRun.mockResolvedValue(
+      comparison({
+        excluded_cases: [{ query_id: 'open', reason: 'no_expectation' }],
+        cases: [comparedCase({ query_id: 'facts', status: 'incomplete', missing: ['required_facts'] })],
+      }),
+    );
+    show(<CompareView runId={RUN_ID} />);
+    expect(await screen.findByText('Fehlende Messung: Erforderliche Fakten')).toBeTruthy();
+    expect(within(rowOf('open')).getByText(/^Ohne erwartetes Ergebnis/)).toBeTruthy();
   });
 
   it('asks for a baseline and prefers the one from the URL', async () => {

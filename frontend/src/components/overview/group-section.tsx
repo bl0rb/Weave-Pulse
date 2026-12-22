@@ -12,11 +12,15 @@ import { countMetric, quantileMetric, rateMetric, sortGroups, tokenMetric, type 
 export function GroupSection({
   summary,
   groupBy,
+  options,
+  collectionFiltered,
   metadataKey,
   onGroupByChange,
 }: {
   summary: AnalyticsSummary;
   groupBy: GroupBy;
+  options: readonly GroupBy[];
+  collectionFiltered: boolean;
   metadataKey: string | null;
   onGroupByChange: (groupBy: GroupBy) => void;
 }) {
@@ -63,9 +67,9 @@ export function GroupSection({
 
   const hints = [
     summary.group_by !== null && summary.group_by !== 'bot' && t('overview.groups.multiHint'),
+    collectionFiltered && t('overview.groups.collectionHint'),
     !metadataKey && t('overview.groups.metadataHint'),
   ].filter(Boolean);
-  const options: GroupBy[] = metadataKey ? ['bot', 'collection', 'metadata'] : ['bot', 'collection'];
 
   return (
     <Panel

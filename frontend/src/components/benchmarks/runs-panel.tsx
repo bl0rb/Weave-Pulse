@@ -13,8 +13,8 @@ import { pulse } from '@/lib/pulse-browser';
 import type { RunStatus, RunSummary } from '@/lib/pulse-types';
 import { useSession } from '@/lib/session-context';
 import { useCursorPages } from '@/lib/use-cursor-pages';
+import { useUrlParams } from '@/lib/use-url-params';
 import { comparePath, RUN_STATUSES, runDuration, runPath } from './model';
-import { useUrlParams } from './use-url-params';
 
 export function RunsPanel() {
   const { t, formatDateTime, formatDuration } = useI18n();

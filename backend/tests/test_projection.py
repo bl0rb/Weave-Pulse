@@ -1,9 +1,11 @@
 import json
+import logging
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app.core.config import settings
 from app.core.crypto import decrypt_content
@@ -23,6 +25,7 @@ from app.models.models import (
     ProcessingJob,
 )
 from app.services import projection
+from app.services.event_validation import ERASURE_EVENT
 from app.services.projection import (
     mark_benchmark_answers,
     orphan_pending_feedback,
@@ -90,7 +93,7 @@ def test_completed_answer_is_projected(writer_token):
         assert source.source_metadata == {'document_type': 'faq', 'tags': ['premium']}
         inbox = db.scalar(select(EventInbox))
         assert inbox.status == 'processed' and inbox.payload is None
-        assert db.scalar(select(ProcessingJob)).status == 'done'
+        assert db.scalar(select(ProcessingJob)) is None
 
 
 def test_failed_and_cancelled_answers_are_projected(writer_token):
@@ -187,6 +190,24 @@ def test_same_revision_with_other_event_is_isolated(writer_token):
         assert _answer(db).feedback_rating == 'helpful'
         assert db.scalar(select(func.count()).select_from(FeedbackHistory)) == 1
         assert 'conflict' in set(db.scalars(select(EventInbox.status)))
+
+
+def test_reused_feedback_revisions_mark_the_answer_as_conflicting(writer_token):
+    _send(writer_token, load_fixture('answer_completed'))
+    for revision in (1, 2):
+        _send(writer_token, _feedback(revision, rating='helpful'))
+    drain_jobs()
+    with SessionLocal() as db:
+        assert (_answer(db).conflict, _answer(db).conflict_event_ids) == (False, [])
+    reused = [_feedback(1, rating='wrong'), _feedback(2, deleted=True)]
+    for envelope in reused:
+        _send(writer_token, envelope)
+    drain_jobs()
+    with SessionLocal() as db:
+        answer = _answer(db)
+        assert answer.conflict is True
+        assert sorted(answer.conflict_event_ids) == sorted(envelope['event_id'] for envelope in reused)
+        assert (answer.feedback_rating, answer.feedback_revision) == ('helpful', 2)
 
 
 def test_pending_feedback_is_orphaned_after_ttl_and_attached_if_answer_arrives(writer_token):
@@ -388,6 +409,89 @@ def test_failing_job_is_retried_then_failed(writer_token, monkeypatch):
         assert (job.status, job.attempts) == ('failed', 2)
         assert db.scalar(select(EventInbox)).status == 'failed'
         assert db.scalar(select(EventInbox)).payload is not None
+
+
+def _fail_all_attempts(db, monkeypatch, attempts: int) -> None:
+    def broken(*args, **kwargs):
+        raise RuntimeError('boom')
+
+    with monkeypatch.context() as patched:
+        patched.setattr('app.worker.project_inbox_event', broken)
+        for _ in range(attempts):
+            db.execute(update(ProcessingJob).values(available_at=datetime.now(timezone.utc) - timedelta(seconds=1)))
+            db.commit()
+            assert process_next_job(db) is True
+
+
+@pytest.mark.parametrize('scope', ['all', 'content'])
+def test_erasure_is_retried_until_it_is_applied(writer_token, monkeypatch, caplog, scope):
+    _send(writer_token, _full_completed())
+    drain_jobs()
+    erasure = load_fixture('erasure_requested')
+    erasure['data'] = {'scope': scope}
+    _send(writer_token, erasure)
+    with SessionLocal() as db, caplog.at_level(logging.ERROR, logger='app.worker'):
+        _fail_all_attempts(db, monkeypatch, settings.job_max_attempts + 12)
+        job = db.scalar(select(ProcessingJob))
+        assert (job.status, job.attempts) == ('pending', settings.job_max_attempts + 12)
+        delay = job.available_at.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
+        assert timedelta(seconds=settings.job_retry_max_seconds - 60) < delay
+        assert delay <= timedelta(seconds=settings.job_retry_max_seconds)
+        assert db.scalar(select(EventInbox.status).where(EventInbox.event_name == ERASURE_EVENT)) == 'pending'
+        assert f"erasure {erasure['event_id']} not applied" in caplog.text
+
+        job.available_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+        assert process_next_job(db) is True
+        assert db.scalar(select(func.count()).select_from(AnswerContent)) == 0
+        assert db.scalar(select(func.count()).select_from(Answer)) == (0 if scope == 'all' else 1)
+        assert db.scalar(select(ErasureMarker)).applied_at is not None
+
+
+def test_maintenance_reopens_only_failed_erasures(writer_token):
+    _send(writer_token, load_fixture('answer_completed'))
+    drain_jobs()
+    _send(writer_token, load_fixture('answer_failed'))
+    _send(writer_token, load_fixture('erasure_requested'))
+    with SessionLocal() as db:
+        db.execute(update(ProcessingJob).values(status='failed', finished_at=datetime.now(timezone.utc)))
+        db.execute(update(EventInbox).where(EventInbox.status == 'pending').values(status='failed'))
+        db.commit()
+        run_maintenance(db)
+    assert drain_jobs() == 1
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(Answer)) == 0
+        assert db.scalar(select(ErasureMarker)).applied_at is not None
+        assert db.scalar(select(ProcessingJob)).status == 'failed'
+
+
+def test_maintenance_removes_only_finished_jobs(writer_token):
+    for name in ('answer_completed', 'answer_failed', 'answer_cancelled'):
+        _send(writer_token, load_fixture(name))
+    with SessionLocal() as db:
+        for job, status in zip(db.scalars(select(ProcessingJob)), ('done', 'failed', 'pending'), strict=True):
+            job.status = status
+        db.commit()
+        run_maintenance(db)
+        assert sorted(db.scalars(select(ProcessingJob.status))) == ['failed', 'pending']
+        assert db.scalar(select(func.count()).select_from(EventInbox)) == 3
+
+
+@pytest.mark.parametrize('name', ['answer', 'feedback'])
+def test_undecryptable_content_does_not_lose_the_event(writer_token, monkeypatch, caplog, name):
+    _send(writer_token, _full_completed() if name == 'answer' else load_fixture('answer_completed'))
+    if name == 'feedback':
+        drain_jobs()
+        _send(writer_token, load_fixture('feedback_full_content'))
+    monkeypatch.setattr(settings, 'secret_key', secrets.token_hex(32))
+    with caplog.at_level(logging.ERROR, logger='app.services.projection'):
+        assert drain_jobs() == 1
+    assert 'cannot be decrypted' in caplog.text
+    with SessionLocal() as db:
+        answer = _answer(db)
+        assert (answer.status, answer.feedback_rating) == ('completed', None if name == 'answer' else 'helpful')
+        assert db.scalar(select(func.count()).select_from(AnswerContent)) == 0
+        assert set(db.scalars(select(EventInbox.status))) == {'processed'}
 
 
 def test_failed_job_content_is_dropped_after_retention(writer_token, monkeypatch):

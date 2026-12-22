@@ -219,6 +219,46 @@ describe('OverviewView', () => {
     expect(screen.getByRole('columnheader', { name: 'Metadatum „document_type“' })).toBeTruthy();
   });
 
+  it('does not offer or request grouping by collection while one is selected', async () => {
+    mocks.search += '&collection=billing&meta=document_type&group=collection';
+    answerWith();
+    mount();
+    await card('Anfragen');
+    expect(mainQueries()).toEqual([expect.objectContaining({ collection: 'billing', group_by: 'bot' })]);
+    const options = within(screen.getByLabelText('Gruppieren nach')).getAllByRole('option');
+    expect(options.map((option) => (option as HTMLOptionElement).value)).toEqual(['bot', 'metadata']);
+    expect(screen.getByText(/solange oben keiner im Filter steht/)).toBeTruthy();
+  });
+
+  it('explains too many metadata values and leads back to a possible grouping', async () => {
+    mocks.search += '&meta=document_id&group=metadata';
+    mocks.analyticsSummary.mockRejectedValue(new PulseApiError(422, 'too_many_group_values'));
+    mount();
+    expect((await screen.findByRole('alert')).textContent).toContain('zu viele verschiedene Werte');
+    expect(screen.queryByRole('button', { name: 'Erneut versuchen' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Nach Bot gruppieren' }));
+    const target = mocks.replace.mock.lastCall?.[0];
+    expect(target).toContain('meta=document_id');
+    expect(target).not.toContain('group=');
+  });
+
+  it('includes the current day after a refresh past midnight UTC', async () => {
+    mocks.search = 'range=this-month';
+    vi.useFakeTimers({ now: new Date('2026-12-31T20:00:00Z'), toFake: ['Date'] });
+    try {
+      answerWith();
+      mount();
+      await card('Anfragen');
+      expect(mainQueries()).toHaveLength(1);
+      vi.setSystemTime(new Date('2027-01-01T09:00:00Z'));
+      fireEvent.click(screen.getByRole('button', { name: 'Aktualisieren' }));
+      await waitFor(() => expect(mainQueries()).toHaveLength(2));
+      expect(mainQueries()[1]).toMatchObject({ from: '2027-01-01T00:00:00Z', to: '2027-01-02T00:00:00Z' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('never groups by metadata without a key', async () => {
     mocks.search += '&group=metadata&granularity=hour';
     answerWith();

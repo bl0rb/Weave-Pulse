@@ -109,8 +109,9 @@ export function RunView({ runId }: { runId: string }) {
         <Panel
           title={t('benchmarks.compare.resultTitle')}
           actions={
-            run.comparison && (
-              <Link className="portal-inline-link" href={comparePath(run.run_id, run.comparison.baseline_id)}>
+            run.comparison &&
+            run.baseline_id && (
+              <Link className="portal-inline-link" href={comparePath(run.run_id, run.baseline_id)}>
                 {t('benchmarks.compare.open')}
               </Link>
             )
@@ -196,7 +197,7 @@ function RunFacts({ run }: { run: RunDetail }) {
                 {run.baseline_id.slice(0, 8)}
               </Link>
             ) : (
-              t('benchmarks.run.noBaseline')
+              t(run.comparison ? 'benchmarks.run.baselineDeleted' : 'benchmarks.run.noBaseline')
             ),
           },
           {

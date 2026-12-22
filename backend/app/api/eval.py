@@ -6,10 +6,11 @@ from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import and_, or_, select, update
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, defer, selectinload
 
 from app.api.events import error_response
-from app.api.golden_sets import Name, find_golden_set
+from app.api.golden_sets import MAX_VERSION, Name, StorableText, find_golden_set, golden_set_not_found
 from app.core.auth import Principal, require_scope
 from app.core.db import get_db
 from app.models.models import EvalRun, GoldenSet
@@ -29,16 +30,16 @@ from app.services.eval_runner import (
 router = APIRouter()
 
 RunStatus = Literal['queued', 'running', 'completed', 'failed', 'cancelled']
-OpaqueId = Annotated[str, StringConstraints(min_length=1, max_length=200)]
+OpaqueId = Annotated[StorableText, StringConstraints(min_length=1, max_length=200)]
 
 
 class EvalRunCreate(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     installation_id: OpaqueId
-    bot_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    bot_id: OpaqueId
     golden_set: Name
-    version: int = Field(ge=1)
+    version: int = Field(ge=1, le=MAX_VERSION)
     baseline_id: uuid.UUID | None = None
     min_coverage: float = Field(default=DEFAULT_MIN_COVERAGE, ge=0.0, le=1.0)
 
@@ -116,6 +117,12 @@ def baseline_matches(baseline: EvalRun, installation_id: str, golden_set_name: s
     return baseline.installation_id == installation_id and baseline.golden_set.name == golden_set_name
 
 
+def _invalid_baseline() -> JSONResponse:
+    return error_response(
+        422, 'invalid_baseline', 'Baseline must be a completed run of the same installation and golden set'
+    )
+
+
 def _run_not_found() -> JSONResponse:
     return error_response(404, 'run_not_found', 'Eval run not found')
 
@@ -132,7 +139,7 @@ def create_run(
         return error_response(422, 'unknown_target', 'No Weave target is configured for this installation')
     golden_set = find_golden_set(db, principal.tenant_id, body.golden_set, body.version)
     if golden_set is None:
-        return error_response(404, 'golden_set_not_found', 'Golden set version not found')
+        return golden_set_not_found()
     if body.baseline_id is not None:
         baseline = find_run(db, principal, body.baseline_id)
         if (
@@ -140,9 +147,7 @@ def create_run(
             or baseline.status != COMPLETED
             or not baseline_matches(baseline, body.installation_id, golden_set.name)
         ):
-            return error_response(
-                422, 'invalid_baseline', 'Baseline must be a completed run of the same installation and golden set'
-            )
+            return _invalid_baseline()
     run = EvalRun(
         tenant_id=principal.tenant_id,
         installation_id=body.installation_id,
@@ -160,7 +165,15 @@ def create_run(
         created_by_token_id=principal.token_id,
     )
     db.add(run)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if find_golden_set(db, principal.tenant_id, body.golden_set, body.version) is None:
+            return golden_set_not_found()
+        if body.baseline_id is not None and find_run(db, principal, body.baseline_id) is None:
+            return _invalid_baseline()
+        raise
     return JSONResponse(
         {'run_id': str(run.id), 'status': run.status},
         status_code=status.HTTP_202_ACCEPTED,
@@ -190,12 +203,19 @@ def list_runs(
             created_at_raw, run_id_raw = decode_cursor(cursor, 2)
             created_at = datetime.fromisoformat(created_at_raw)
             after_id = uuid.UUID(run_id_raw)
-        except (InvalidCursor, TypeError, ValueError):
+        except (InvalidCursor, AttributeError, TypeError, ValueError):
             return error_response(400, 'invalid_cursor', 'Invalid cursor')
         query = query.where(
             or_(EvalRun.created_at < created_at, and_(EvalRun.created_at == created_at, EvalRun.id < after_id))
         )
-    query = query.options(selectinload(EvalRun.golden_set))
+    query = query.options(
+        selectinload(EvalRun.golden_set),
+        defer(EvalRun.comparison),
+        defer(EvalRun.metrics),
+        defer(EvalRun.versions),
+        defer(EvalRun.config),
+        defer(EvalRun.case_attempts),
+    )
     rows = db.scalars(query.order_by(EvalRun.created_at.desc(), EvalRun.id.desc()).limit(limit + 1)).all()
     page = rows[:limit]
     next_cursor = None

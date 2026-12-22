@@ -59,6 +59,8 @@ export const overview = {
   'groups.collection': 'Wissensbereich',
   'groups.metadata': 'Metadatum „{key}“',
   'groups.metadataHint': 'Nach einem Metadatum lässt sich gruppieren, sobald oben eines im Filter steht.',
+  'groups.collectionHint': 'Nach Wissensbereich lässt sich gruppieren, solange oben keiner im Filter steht.',
+  'groups.useBot': 'Nach Bot gruppieren',
   'groups.multiHint': 'Eine Antwort kann zu mehreren Zeilen zählen.',
   'groups.empty': 'Keine Gruppen für diese Auswahl',
   latencyP50: 'Antwortzeit P50',

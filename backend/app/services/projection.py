@@ -1,9 +1,11 @@
 import hashlib
+import logging
 import uuid
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from cryptography.fernet import InvalidToken
 from sqlalchemy import delete, exists, select, text, update
 from sqlalchemy.orm import Session
 
@@ -25,6 +27,8 @@ from app.models.models import (
 from app.services.access import answer_metadata_entries
 from app.services.event_validation import ERASURE_EVENT, FEEDBACK_EVENTS, TERMINAL_EVENTS
 from app.services.ingest import erasure_scopes
+
+logger = logging.getLogger(__name__)
 
 TERMINAL_STATUS = {
     'weave.answer.completed': 'completed',
@@ -127,6 +131,22 @@ def _content_erased_at(db: Session, inbox: EventInbox, now: datetime) -> datetim
     return marker.applied_at or now
 
 
+def _record_conflict(answer: Answer, inbox: EventInbox, now: datetime) -> None:
+    event_id = str(inbox.event_id)
+    if event_id not in answer.conflict_event_ids:
+        answer.conflict = True
+        answer.conflict_event_ids = [*answer.conflict_event_ids, event_id]
+        answer.updated_at = now
+
+
+def _decrypt_inbox_content(inbox: EventInbox) -> dict[str, Any] | None:
+    try:
+        return decrypt_content(inbox.content_encrypted)
+    except InvalidToken:
+        logger.error('content of event %s cannot be decrypted, projecting without it', inbox.event_id)
+        return None
+
+
 def _project_terminal(
     db: Session, inbox: EventInbox, envelope: dict[str, Any], content: dict[str, Any] | None, now: datetime
 ) -> str:
@@ -134,11 +154,7 @@ def _project_terminal(
     if existing is not None:
         if existing.terminal_event_id == inbox.event_id:
             return INBOX_PROCESSED
-        event_id = str(inbox.event_id)
-        if event_id not in existing.conflict_event_ids:
-            existing.conflict = True
-            existing.conflict_event_ids = [*existing.conflict_event_ids, event_id]
-            existing.updated_at = now
+        _record_conflict(existing, inbox, now)
         return INBOX_CONFLICT
 
     data = envelope['data']
@@ -241,10 +257,14 @@ def _project_feedback(
             FeedbackHistory.revision == revision,
         )
     )
-    if taken is not None:
-        return INBOX_PROCESSED if taken == inbox.event_id else INBOX_CONFLICT
-
+    if taken == inbox.event_id:
+        return INBOX_PROCESSED
     answer = find_answer(db, inbox.tenant_id, inbox.installation_id, inbox.answer_id)
+    if taken is not None:
+        if answer is not None:
+            _record_conflict(answer, inbox, now)
+        return INBOX_CONFLICT
+
     upserted = inbox.event_name == 'weave.feedback.upserted'
     row = FeedbackHistory(
         tenant_id=inbox.tenant_id,
@@ -327,7 +347,7 @@ def project_inbox_event(db: Session, inbox: EventInbox, now: datetime | None = N
         else:
             content = None
             if inbox.content_encrypted and 'content' not in scopes:
-                content = decrypt_content(inbox.content_encrypted)
+                content = _decrypt_inbox_content(inbox)
             if inbox.event_name in TERMINAL_EVENTS:
                 status = _project_terminal(db, inbox, envelope, content, now)
             elif inbox.event_name in FEEDBACK_EVENTS:

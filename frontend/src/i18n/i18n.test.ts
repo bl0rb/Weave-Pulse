@@ -21,6 +21,19 @@ describe('messages', () => {
     expect(translate('en', 'chrome.nav.overview')).toBe('Overview');
   });
 
+  it.each([
+    'common.error.too_many_group_values',
+    'common.error.group_by_conflict',
+    'common.error.golden_set_in_use',
+    'benchmarks.runError.weave_unavailable',
+    'benchmarks.runError.nothing_measured',
+    'benchmarks.measurement.required_facts',
+    'benchmarks.excluded.no_expectation',
+  ] as const)('explains %s in both languages', (key) => {
+    expect(hasMessage(key)).toBe(true);
+    expect(translate('en', key)).not.toBe(translate('de', key));
+  });
+
   it('knows only existing keys', () => {
     expect(hasMessage('common.outcome.no_context')).toBe(true);
     expect(hasMessage('common.outcome.toString')).toBe(false);

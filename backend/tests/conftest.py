@@ -4,6 +4,7 @@ import os
 import secrets
 import tempfile
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -75,15 +76,16 @@ def make_token(
     expires_days: int | None = None,
 ) -> str:
     with SessionLocal() as db:
-        _, raw = issue_token(
+        token, raw = issue_token(
             db,
             label='test',
             tenant_id=tenant_id,
             installation_id=installation_id,
             scopes=scopes,
             allowed_collections=allowed_collections,
-            expires_days=expires_days,
         )
+        if expires_days is not None:
+            token.expires_at = datetime.now(timezone.utc) + timedelta(days=expires_days)
         db.commit()
     return raw
 

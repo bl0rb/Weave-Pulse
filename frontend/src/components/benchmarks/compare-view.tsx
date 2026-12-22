@@ -9,12 +9,12 @@ import { useI18n } from '@/i18n/provider';
 import { pulse } from '@/lib/pulse-browser';
 import type { MetricDelta, RunComparison, RunDetail } from '@/lib/pulse-types';
 import { useResource } from '@/lib/use-resource';
+import { useUrlParams } from '@/lib/use-url-params';
 import { CompareCases } from './compare-cases';
 import { ComparisonSummary } from './comparison-summary';
 import { MEASUREMENTS, metricLabel, rankMetricKeys, runPath } from './model';
 import { Delta, formatScore, measurementLabel, messageOr, runLabel } from './shared';
 import { useLocalPages } from './use-local-pages';
-import { useUrlParams } from './use-url-params';
 
 export function CompareView({ runId }: { runId: string }) {
   const { t } = useI18n();

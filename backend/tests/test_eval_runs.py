@@ -1,14 +1,27 @@
 import json
+import threading
+import time
 import uuid
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine, event, select, text
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.db import SessionLocal
-from app.models.models import Answer, EvalResult, EvalRun, EvalTarget
+from app.core.db import SessionLocal, engine
+from app.models.models import (
+    Answer,
+    EvalResult,
+    EvalRun,
+    EvalRunCollection,
+    EvalTarget,
+    GoldenSet,
+    GoldenSetCase,
+)
 from app.services import eval_runner
+from app.services.eval_pagination import encode_cursor
 from app.services.weave_client import PURPOSE_HEADER, chat_context
 from app.services.eval_runner import (
     MAX_CASE_RETRIES,
@@ -42,7 +55,8 @@ class FakeWeave:
         self.overrides: dict[tuple[str, str], httpx.Response] = {}
         self.scripted: list[httpx.Response] = []
         self.requests: list[tuple[str, dict, dict]] = []
-        self.search_lineage = False
+        self.search_lineage = True
+        self.chunks_per_lineage = 3
         self.collection = 'service'
         self.without_retrieval: set[str] = set()
         self.errors: list[Exception] = []
@@ -74,7 +88,7 @@ class FakeWeave:
             return override
         headers = self.purpose_headers(question)
         if request.url.path == '/v1/search':
-            return httpx.Response(200, json=self._search(question, body['top_k']), headers=headers)
+            return httpx.Response(200, json=self._search(question, body), headers=headers)
         if request.url.path == '/v1/chat':
             return httpx.Response(200, json=self._chat(question, body['bot_id']), headers=headers)
         return httpx.Response(404, json={'detail': 'not found'})
@@ -84,11 +98,19 @@ class FakeWeave:
             return {}
         return {PURPOSE_HEADER: self.purpose}
 
-    def _search(self, question: str, top_k: int) -> dict:
+    def _search(self, question: str, body: dict) -> dict:
+        top_k = body.get('top_k', 50)
+        final_k = body.get('final_k', min(5, top_k))
+        chunks = [
+            (lineage, chunk) for lineage in self.search_results.get(question, [])
+            for chunk in range(self.chunks_per_lineage)
+        ][:top_k]
+        if body.get('dedupe', 'none') == 'document':
+            chunks = [(lineage, chunk) for lineage, chunk in chunks if chunk == 0]
         results = []
-        for rank, lineage in enumerate(self.search_results.get(question, [])[:top_k], start=1):
+        for rank, (lineage, chunk) in enumerate(chunks[:final_k], start=1):
             source = {'document': f'{lineage}.md', 'document_id': f'doc-{lineage}', 'chunk_id': rank,
-                      'citation_id': f'c-{lineage}', 'collection': self.collection, 'document_version': 3}
+                      'citation_id': f'c-{lineage}-{chunk}', 'collection': self.collection, 'document_version': 3}
             if self.search_lineage:
                 source['lineage_id'] = lineage
             results.append({'rank': rank, 'text': 'passage', 'scores': {}, 'source': source})
@@ -226,7 +248,7 @@ def test_run_measures_search_and_chat_per_case(weave, token):
         assert headers['x-weave-run-id'] == run['run_id']
         assert headers['x-weave-query-id'] in {'q1', 'q2'}
     search_body, chat_body = weave.requests[0][2], weave.requests[1][2]
-    assert search_body == {'query': 'Frage eins', 'top_k': 3}
+    assert search_body == {'query': 'Frage eins', 'top_k': 50, 'final_k': 3, 'dedupe': 'document'}
     assert chat_body == {'bot_id': BOT, 'message': 'Frage eins'}
 
     assert run['result'] is None
@@ -240,9 +262,9 @@ def test_run_measures_search_and_chat_per_case(weave, token):
     assert first['metrics']['chat']['comparable'] is True
     assert first['metrics']['chat']['ranked_ids'] == ['line-1']
     assert [source['lineage_id'] for source in first['chat_sources']] == ['line-1']
-    assert first['metrics']['search']['comparable'] is False
-    assert first['metrics']['search']['ranked_ids'] == ['doc-line-1']
-    assert first['comparable'] is False
+    assert first['metrics']['search']['comparable'] is True
+    assert first['metrics']['search']['ranked_ids'] == ['line-1']
+    assert first['comparable'] is True
     assert first['versions']['index_version'] == 'idx-7'
     assert first['versions']['search_index_version'] == 'idx-7'
     assert first['versions']['model'] == 'local/model-a'
@@ -258,12 +280,23 @@ def test_run_measures_search_and_chat_per_case(weave, token):
     assert run['config']['k_values'] == [1, 3]
 
 
-def test_lineage_in_search_makes_results_comparable(weave, token):
-    weave.search_lineage = True
+def test_search_without_lineage_is_not_comparable_and_not_scored(weave, token):
+    weave.search_lineage = False
     create_golden_set(token)
     run = completed_run(token)
-    assert all(result['comparable'] for result in run['results'])
-    assert run['metrics']['search']['comparable_cases'] == 2
+    assert not any(result['comparable'] for result in run['results'])
+    assert run['results'][0]['metrics']['search']['ranked_ids'] == ['doc-line-1']
+    assert run['metrics']['search']['comparable_cases'] == 0
+    assert run['metrics']['search']['mrr'] == {'value': None, 'n': 0}
+
+
+def test_search_recall_covers_the_largest_k_with_distinct_documents(weave, token):
+    ranking = [f'line-{index}' for index in range(1, 13)]
+    weave.search_results['Frage eins'] = ranking
+    create_golden_set(token, cases=[{**CASES[0], 'expected_lineage_ids': ['line-7']}], k_values=(1, 3, 5, 10))
+    search = completed_run(token)['results'][0]['metrics']['search']
+    assert search['ranked_ids'] == ranking[:10]
+    assert (search['recall@5'], search['recall@10'], search['mrr']) == (0.0, 1.0, 1 / 7)
 
 
 def test_returned_answer_ids_are_flagged_benchmark(weave, token):
@@ -428,7 +461,7 @@ def test_rejected_call_is_recorded_as_case_error(weave, token):
     second = run['results'][1]
     assert second['status'] == 'error'
     assert second['error'] == 'chat:weave_rejected:422'
-    assert second['metrics']['search']['ranked_ids'] == ['doc-line-2']
+    assert second['metrics']['search']['ranked_ids'] == ['line-2']
     assert 'chat' not in second['metrics']
     assert run['metrics']['errors'] == 1
     assert run['metrics']['coverage'] == 0.5
@@ -502,7 +535,7 @@ def test_rate_limit_without_retry_after_backs_off_and_finally_records_error(weav
     assert delays == [5.0, 10.0, 20.0, 40.0, 80.0]
     run_worker()
     run = get_run(token, run_id)
-    assert run['status'] == 'completed'
+    assert (run['status'], run['error']) == ('failed', 'nothing_measured')
     assert run['results'][0]['status'] == 'error'
     assert run['results'][0]['error'] == 'rate_limited'
 
@@ -880,7 +913,7 @@ def test_marked_chat_failure_keeps_the_attempt_cap(weave, token, clock):
             clock.now = max(clock.now, load_target_state(db, INSTALLATION).blocked_until)
     run_worker()
     run = get_run(token, run_id)
-    assert run['status'] == 'completed'
+    assert (run['status'], run['error']) == ('failed', 'weave_unavailable')
     assert (run['results'][0]['status'], run['results'][0]['error']) == ('error', 'weave_unavailable')
     assert [path for path, _, _ in weave.requests] == ['/v1/search', '/v1/chat'] * (MAX_CASE_RETRIES + 1)
 
@@ -1127,28 +1160,463 @@ def test_blocked_target_does_not_starve_other_targets(weave, token, clock, monke
 
 
 def test_unmeasured_cases_do_not_count_as_unchanged(weave, token, clock):
-    cases = [{'query_id': f'q{index}', 'question': f'Frage {index}'} for index in range(3)]
+    cases = _numbered_cases(weave, 3)
     create_golden_set(token, cases=cases)
     baseline = completed_run(token)
-    weave.scripted = [httpx.Response(503) for _ in range(3 * (MAX_CASE_RETRIES + 1))]
+    for case in cases[:2]:
+        weave.overrides[('/v1/search', case['question'])] = httpx.Response(503)
     run_id = start_run(token, baseline_id=baseline['run_id'])
-    for _ in range(3 * (MAX_CASE_RETRIES + 1)):
-        run_worker(max_steps=1)
-        with SessionLocal() as db:
-            clock.now = max(clock.now, load_target_state(db, INSTALLATION).blocked_until)
-    run_worker()
+    run_worker_through_backoff(clock)
     candidate = get_run(token, run_id)
-    assert [result['status'] for result in candidate['results']] == ['error'] * 3
+    assert candidate['status'] == 'completed'
+    assert [result['status'] for result in candidate['results']] == ['error', 'error', 'completed']
     assert candidate['result'] == 'inconclusive'
-    assert candidate['comparison']['coverage']['paired'] == 0
-    assert {case['reason'] for case in candidate['comparison']['excluded_cases']} == {'measurement_error'}
+    assert candidate['comparison']['coverage']['paired'] == 1
+    assert candidate['comparison']['excluded_cases'] == [
+        {'query_id': case['query_id'], 'reason': 'measurement_error'} for case in cases[:2]
+    ]
+
+
+def _numbered_cases(weave: FakeWeave, count: int) -> list[dict]:
+    cases = [
+        {'query_id': f'q{index}', 'question': f'Frage {index}', 'expected_outcome': 'answered',
+         'expected_lineage_ids': [f'line-{index}']}
+        for index in range(count)
+    ]
+    for case in cases:
+        weave.set_case(case['question'], list(case['expected_lineage_ids']))
+    return cases
+
+
+def run_worker_through_backoff(clock: FakeClock, max_steps: int = 200) -> None:
+    for _ in range(max_steps):
+        if run_worker(max_steps=1):
+            continue
+        with SessionLocal() as db:
+            blocked_until = load_target_state(db, INSTALLATION).blocked_until
+        if blocked_until <= clock.now:
+            return
+        clock.now = blocked_until
+    raise AssertionError('worker did not finish')
+
+
+def test_run_fails_after_three_consecutive_unavailable_cases(weave, token, clock):
+    cases = _numbered_cases(weave, 20)
+    create_golden_set(token, cases=cases)
+    for case in cases[2:]:
+        weave.overrides[('/v1/search', case['question'])] = httpx.Response(503)
+    run_id = start_run(token)
+    waiting = start_run(token)
+    run_worker_through_backoff(clock)
+    run = get_run(token, run_id)
+    assert (run['status'], run['error']) == ('failed', 'weave_unavailable')
+    assert [result['error'] for result in run['results']] == [None, None] + ['weave_unavailable'] * 3
+    assert run['finished_at'] is not None
+    assert get_run(token, waiting)['status'] == 'failed'
+
+
+def test_unavailable_cases_with_a_success_between_them_do_not_fail_the_run(weave, token, clock):
+    cases = _numbered_cases(weave, 5)
+    create_golden_set(token, cases=cases)
+    for index in (0, 1, 3, 4):
+        weave.overrides[('/v1/search', cases[index]['question'])] = httpx.Response(503)
+    run_id = start_run(token)
+    run_worker_through_backoff(clock)
+    run = get_run(token, run_id)
+    assert run['status'] == 'completed'
+    assert run['metrics']['errors'] == 4
+
+
+def test_run_without_any_measurement_fails(weave, token):
+    create_golden_set(token)
+    baseline = completed_run(token)
+    for case in CASES:
+        for path in ('/v1/search', '/v1/chat'):
+            weave.overrides[(path, case['question'])] = httpx.Response(
+                422, json={}, headers=weave.purpose_headers()
+            )
+    run_id = start_run(token, baseline_id=baseline['run_id'])
+    run_worker()
+    run = get_run(token, run_id)
+    assert (run['status'], run['error'], run['result']) == ('failed', 'nothing_measured', None)
+    assert run['metrics']['errors'] == 2
 
 
 def test_failed_chat_call_makes_the_case_incomplete(weave, token):
-    create_golden_set(token, cases=[{'query_id': 'q1', 'question': 'Frage eins'}])
+    create_golden_set(token, cases=[
+        {'query_id': 'q1', 'question': 'Frage eins', 'expected_outcome': 'answered'},
+    ])
     baseline = completed_run(token)
     weave.overrides[('/v1/chat', 'Frage eins')] = httpx.Response(422, json={})
     candidate = completed_run(token, baseline_id=baseline['run_id'])
     assert candidate['result'] == 'inconclusive'
     case = candidate['comparison']['cases'][0]
-    assert case['status'] == 'incomplete' and case['missing'] == ['chat']
+    assert case['status'] == 'incomplete' and case['missing'] == ['outcome', 'chat']
+
+
+def test_cases_without_evaluated_expectation_never_pass(weave, token):
+    create_golden_set(token, cases=[
+        {'query_id': 'facts', 'question': 'Frage eins', 'required_facts': ['30 Tage']},
+        {'query_id': 'none', 'question': 'Frage zwei'},
+    ])
+    baseline = completed_run(token)
+    for case in CASES:
+        weave.set_case(case['question'], [], outcome='no_context')
+    candidate = completed_run(token, baseline_id=baseline['run_id'], min_coverage=0.0)
+    comparison = candidate['comparison']
+    assert candidate['result'] == 'inconclusive'
+    assert comparison['coverage']['value'] == 0.5
+    assert comparison['excluded_cases'] == [{'query_id': 'none', 'reason': 'no_expectation'}]
+    assert [(case['status'], case['missing']) for case in comparison['cases']] == [('incomplete', ['required_facts'])]
+
+
+def test_required_facts_do_not_hide_a_regression(weave, token):
+    create_golden_set(token, cases=[{**CASES[0], 'required_facts': ['30 Tage']}])
+    baseline = completed_run(token)
+    weave.set_case('Frage eins', ['line-9'])
+    assert completed_run(token, baseline_id=baseline['run_id'])['result'] == 'regression'
+
+
+def _runs_with_k_values(token, weave, cases, baseline_k, candidate_k, change=lambda: None) -> dict:
+    create_golden_set(token, cases=cases, k_values=baseline_k)
+    baseline = completed_run(token)
+    change()
+    create_golden_set(token, version=2, cases=cases, k_values=candidate_k)
+    return completed_run(token, version=2, baseline_id=baseline['run_id'])
+
+
+def test_lost_source_is_found_across_different_k_values(weave, token):
+    cases = [{**CASES[0], 'expected_lineage_ids': ['line-1', 'a']}]
+    weave.set_case('Frage eins', ['line-1', 'a', 'b'])
+    candidate = _runs_with_k_values(
+        token, weave, cases, (1,), (3,), lambda: weave.set_case('Frage eins', ['line-1', 'x', 'y'])
+    )
+    assert candidate['result'] == 'regression'
+    case = candidate['comparison']['cases'][0]
+    assert {'measurement': 'chat', 'metric': 'recall@3', 'baseline': 1.0, 'candidate': 0.5} in case['changes']
+    assert candidate['comparison']['metrics']['chat']['recall@3'] == {
+        'baseline': 1.0, 'candidate': 0.5, 'delta': -0.5, 'n': 1,
+    }
+
+
+def test_missing_baseline_depth_is_reported_and_unchanged_sources_are_not(weave, token):
+    weave.set_case('Frage eins', ['line-1', 'a', 'b'])
+    candidate = _runs_with_k_values(token, weave, [CASES[0]], (1,), (1, 3))
+    comparison = candidate['comparison']
+    assert candidate['result'] == 'inconclusive'
+    case = comparison['cases'][0]
+    assert (case['status'], case['missing'], case['changes']) == ('incomplete', ['search'], [])
+    assert case['sources_changed'] == {}
+    assert comparison['metrics']['search']['recall@1']['n'] == 1
+    assert comparison['metrics']['search']['recall@3'] == {
+        'baseline': None, 'candidate': None, 'delta': None, 'n': 0,
+    }
+    assert comparison['metrics']['chat']['recall@3']['n'] == 1
+
+
+def test_deeper_baseline_is_evaluated_at_the_candidate_k_values(weave, token):
+    weave.set_case('Frage eins', ['x', 'y', 'z', 'line-1', 'v'])
+    candidate = _runs_with_k_values(token, weave, [CASES[0]], (1, 3, 5), (1, 3))
+    assert candidate['result'] == 'pass'
+    case = candidate['comparison']['cases'][0]
+    assert (case['status'], case['missing'], case['changes'], case['sources_changed']) == ('unchanged', [], [], {})
+
+
+def test_exhausted_search_has_depth_for_larger_k_values(weave, token):
+    candidate = _runs_with_k_values(token, weave, [CASES[0]], (3,), (1, 3, 10))
+    assert candidate['result'] == 'pass'
+
+
+def test_installations_take_turns_with_one_worker(weave, token, clock, monkeypatch):
+    monkeypatch.setitem(settings.weave_targets, 'other-inst', dict(settings.weave_targets[INSTALLATION]))
+    for target in settings.weave_targets.values():
+        monkeypatch.setitem(target, 'min_interval_ms', '100')
+    tenant_wide = make_token(('eval:run', 'quality:admin'), installation_id=None, allowed_collections=('service',))
+    create_golden_set(tenant_wide, cases=_numbered_cases(weave, 10))
+    first = start_run(tenant_wide)
+    second = start_run(tenant_wide, installation_id='other-inst')
+    run_worker(max_steps=6)
+    measured = [get_run(tenant_wide, run_id)['progress']['measured'] for run_id in (first, second)]
+    assert measured == [3, 3]
+
+
+def test_run_list_does_not_load_large_columns(weave, token):
+    create_golden_set(token)
+    completed_run(token)
+    statements = []
+
+    def record(connection, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(engine, 'before_cursor_execute', record)
+    try:
+        assert len(_get(token, '/v1/eval/runs').json()['items']) == 1
+    finally:
+        event.remove(engine, 'before_cursor_execute', record)
+    run_queries = [statement for statement in statements if 'FROM eval_runs' in statement]
+    assert len(run_queries) == 1
+    for column in ('comparison', 'metrics', 'versions', 'config', 'case_attempts'):
+        assert f'eval_runs.{column}' not in run_queries[0]
+
+
+def _cursor(*values) -> str:
+    return encode_cursor(list(values))
+
+
+@pytest.mark.parametrize(
+    'cursor',
+    [
+        _cursor('2026-12-22T10:00:00+00:00', 1),
+        _cursor(5, new_uuid()),
+        _cursor('2026-12-22T10:00:00+00:00', None),
+    ],
+    ids=['numeric_id', 'numeric_time', 'null_id'],
+)
+def test_malformed_run_cursors_are_rejected(token, cursor):
+    response = _get(token, '/v1/eval/runs', cursor=cursor)
+    assert (response.status_code, response.json()['code']) == (400, 'invalid_cursor')
+
+
+@pytest.mark.postgres
+def test_invalid_eval_input_is_rejected_on_postgres(pg_sessions, pg_client):  # noqa: F811
+    from tests.test_postgres import _token
+
+    headers = _headers(_token(
+        pg_sessions, scopes=('eval:run', 'quality:admin'), allowed_collections=('service',), installation_id=None
+    ))
+    assert pg_client.get('/v1/eval/runs', params={'installation_id': 'a\x00b'}, headers=headers).status_code == 422
+    for moment in ('0001-01-01T00:00:00+02:00', '9999-12-31T23:00:00-02:00'):
+        params = {'cursor': _cursor(moment, new_uuid())}
+        assert pg_client.get('/v1/eval/runs', params=params, headers=headers).status_code == 200
+    run_body = {'installation_id': INSTALLATION, 'bot_id': BOT, 'golden_set': 'service-de', 'version': 1}
+    for change in ({'version': 3000000000}, {'bot_id': 'a\x00b'}, {'installation_id': 'a\x00b'}):
+        assert pg_client.post('/v1/eval/runs', json={**run_body, **change}, headers=headers).status_code == 422
+
+    golden_set = {'name': 'service-de', 'version': 1, 'cases': [CASES[0]]}
+    assert pg_client.post(
+        '/v1/golden-sets', json={**golden_set, 'version': 3000000000}, headers=headers
+    ).status_code == 422
+    for change in ({'question': 'a\x00b'}, {'labels': {'topic': 'a\x00'}}, {'required_facts': ['a\x00']}):
+        body = {**golden_set, 'cases': [{**CASES[0], **change}]}
+        assert pg_client.post('/v1/golden-sets', json=body, headers=headers).status_code == 422
+    for path, body in (
+        *(('/v1/eval/runs', {**run_body, key: 'b\ud83d'}) for key in ('bot_id', 'installation_id')),
+        *(('/v1/golden-sets', {**golden_set, 'cases': [{**CASES[0], **change}]}) for change in (
+            {'question': 'halbes Emoji \ud83d'}, {'labels': {'topic': 'a\ud83d'}}, {'labels': {'a\ud83d': 'b'}},
+            {'required_facts': ['a\ud83d']}, {'expected_lineage_ids': ['a\ud83d']}, {'a\ud83d': 'b'},
+        )),
+    ):
+        response = pg_client.post(
+            path, content=json.dumps(body), headers={**headers, 'Content-Type': 'application/json'}
+        )
+        assert response.status_code == 422, body
+        assert response.json()['detail'][0]['loc'][0] == 'body'
+    for method in (pg_client.get, pg_client.delete):
+        assert method('/v1/golden-sets/service-de/3000000000', headers=headers).status_code == 404
+    for cursor in (_cursor('a\x00', 1), _cursor('a', 3000000000), _cursor('a', True)):
+        assert pg_client.get('/v1/golden-sets', params={'cursor': cursor}, headers=headers).status_code == 400
+
+
+def _start_pg_run(pg_sessions, pg_client) -> tuple[uuid.UUID, dict]:  # noqa: F811
+    from tests.test_postgres import _token
+
+    headers = _headers(_token(
+        pg_sessions, scopes=('eval:run', 'quality:admin'), allowed_collections=('service',)
+    ))
+    body = {'name': 'service-de', 'version': 1, 'k_values': [1, 3], 'cases': CASES}
+    assert pg_client.post('/v1/golden-sets', json=body, headers=headers).status_code == 201
+    run_body = {'installation_id': INSTALLATION, 'bot_id': BOT, 'golden_set': 'service-de', 'version': 1}
+    response = pg_client.post('/v1/eval/runs', json=run_body, headers=headers)
+    return uuid.UUID(response.json()['run_id']), headers
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize('lost_connections', ['lock', 'all'])
+def test_lost_target_lock_during_a_call_keeps_the_run(
+    pg_sessions, pg_client, weave, monkeypatch, lost_connections,  # noqa: F811
+):
+    run_id, headers = _start_pg_run(pg_sessions, pg_client)
+    engines = {name: create_engine(pg_sessions.kw['bind'].url) for name in ('first', 'second')}
+    kill = 'SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE pid = ANY(:pids)'
+    pids: list[int] = []
+    listener = lambda connection, _: pids.append(connection.info.backend_pid)  # noqa: E731
+    event.listen(engines['first'], 'connect', listener)
+    inner_steps = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/v1/chat' and not inner_steps:
+            inner_steps.append(True)
+            with pg_sessions() as admin:
+                locked = set(admin.scalars(text(
+                    "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND pid = ANY(:pids)"
+                ), {'pids': pids}))
+                admin.execute(text(kill), {'pids': pids if lost_connections == 'all' else sorted(locked)})
+                assert locked
+            with Session(engines['second'], expire_on_commit=False, autoflush=False) as other:
+                assert process_next_eval_step(other) is True
+        return weave.handle(request)
+
+    monkeypatch.setattr(eval_runner, 'transport', httpx.MockTransport(handle))
+    try:
+        with Session(engines['first'], expire_on_commit=False, autoflush=False) as db:
+            with pytest.raises(OperationalError):
+                process_next_eval_step(db)
+        run = pg_client.get(f'/v1/eval/runs/{run_id}', headers=headers).json()
+        assert (run['status'], run['error'], run['progress']['measured']) == ('running', None, 1)
+        with pg_sessions() as db:
+            while process_next_eval_step(db):
+                pass
+        run = pg_client.get(f'/v1/eval/runs/{run_id}', headers=headers).json()
+        assert run['status'] == 'completed'
+        assert [result['status'] for result in run['results']] == ['completed', 'completed']
+    finally:
+        for own_engine in engines.values():
+            own_engine.dispose()
+
+
+def test_storage_error_keeps_the_run_and_other_errors_fail_it(weave, token, monkeypatch):
+    create_golden_set(token)
+    run_id = start_run(token)
+    for error, status in ((OperationalError('x', {}, Exception()), 'running'), (KeyError('x'), 'failed')):
+        with monkeypatch.context() as patch:
+            def store(*args, error=error):
+                raise error
+
+            patch.setattr(eval_runner, 'mark_benchmark_answers', store)
+            if status == 'running':
+                with pytest.raises(OperationalError):
+                    run_worker(max_steps=1)
+            else:
+                run_worker(max_steps=1)
+        run = get_run(token, run_id)
+        assert (run['status'], run['progress']['measured']) == (status, 0)
+
+
+def _delete_set(http, headers: dict, version: int = 1):
+    return http.delete(f'/v1/golden-sets/service-de/{version}', headers=headers)
+
+
+def test_delete_golden_set_removes_cases_runs_and_results(weave, token):
+    create_golden_set(token)
+    baseline = completed_run(token)
+    create_golden_set(token, version=2)
+    kept = completed_run(token, version=2, baseline_id=baseline['run_id'])
+
+    assert _delete_set(client, _headers(token)).status_code == 204
+
+    assert _get(token, '/v1/golden-sets/service-de/1').status_code == 404
+    assert _get(token, f'/v1/eval/runs/{baseline["run_id"]}').status_code == 404
+    after = get_run(token, kept['run_id'])
+    assert after['baseline_id'] is None
+    assert (after['comparison'], after['result']) == (kept['comparison'], 'pass')
+    assert after['results'] == kept['results']
+    run_id = uuid.UUID(kept['run_id'])
+    with SessionLocal() as db:
+        assert set(db.scalars(select(EvalResult.run_id))) == {run_id}
+        assert set(db.scalars(select(EvalRunCollection.run_id))) == {run_id}
+        assert set(db.scalars(select(GoldenSetCase.golden_set_id))) == set(db.scalars(select(GoldenSet.id)))
+        assert db.scalars(select(GoldenSet.version)).all() == [2]
+    assert _delete_set(client, _headers(token)).json()['code'] == 'golden_set_not_found'
+
+
+def test_delete_golden_set_in_use_is_rejected(weave, token):
+    create_golden_set(token)
+    run_id = start_run(token)
+    for expected_status in ('queued', 'running'):
+        assert get_run(token, run_id)['status'] == expected_status
+        response = _delete_set(client, _headers(token))
+        assert (response.status_code, response.json()['code']) == (409, 'golden_set_in_use')
+        run_worker(max_steps=1)
+    run_worker()
+    assert _delete_set(client, _headers(token)).status_code == 204
+
+
+def test_delete_golden_set_requires_scope_and_tenant(weave, token):
+    create_golden_set(token)
+    assert _delete_set(client, _headers(make_token(('eval:run',)))).status_code == 403
+    assert _delete_set(client, _headers(make_token(('quality:admin',), tenant_id='other'))).status_code == 404
+    assert _get(token, '/v1/golden-sets/service-de/1').status_code == 200
+
+
+def test_active_run_that_loses_its_baseline_is_inconclusive(weave, token):
+    create_golden_set(token)
+    baseline = completed_run(token)
+    create_golden_set(token, version=2)
+    run_id = start_run(token, version=2, baseline_id=baseline['run_id'])
+    run_worker(max_steps=1)
+    assert _delete_set(client, _headers(token)).status_code == 204
+    run = completed_run_after(token, run_id)
+    assert (run['baseline_id'], run['comparison'], run['result']) == (None, None, 'inconclusive')
+
+
+@pytest.mark.postgres
+def test_golden_set_deleted_while_a_run_is_created(pg_sessions, pg_client, weave):  # noqa: F811
+    run_id, headers = _start_pg_run(pg_sessions, pg_client)
+    assert _delete_set(pg_client, headers).status_code == 409
+    with pg_sessions() as db:
+        while process_next_eval_step(db):
+            pass
+    set_body = {'name': 'service-de', 'version': 2, 'k_values': [1, 3], 'cases': CASES}
+    assert pg_client.post('/v1/golden-sets', json=set_body, headers=headers).status_code == 201
+    factory_class = pg_sessions.class_
+
+    def create_while_deleting(version: int, **extra):
+        pending = [version if not extra else 1]
+
+        def delete_first(session, *args):
+            if pending and any(isinstance(item, EvalRun) for item in session.new):
+                assert _delete_set(pg_client, headers, pending.pop()).status_code == 204
+
+        event.listen(factory_class, 'before_flush', delete_first)
+        try:
+            body = {'installation_id': INSTALLATION, 'bot_id': BOT, 'golden_set': 'service-de', 'version': version}
+            return pg_client.post('/v1/eval/runs', json={**body, **extra}, headers=headers)
+        finally:
+            event.remove(factory_class, 'before_flush', delete_first)
+
+    lost_baseline = create_while_deleting(2, baseline_id=str(run_id))
+    assert (lost_baseline.status_code, lost_baseline.json()['code']) == (422, 'invalid_baseline')
+    lost_set = create_while_deleting(2)
+    assert (lost_set.status_code, lost_set.json()['code']) == (404, 'golden_set_not_found')
+    with pg_sessions() as db:
+        assert db.scalars(select(EvalRun)).all() == []
+        assert db.scalars(select(GoldenSetCase)).all() == []
+
+
+@pytest.mark.postgres
+def test_run_created_while_its_baseline_is_deleted_ends_inconclusive(pg_sessions, pg_client, weave):  # noqa: F811
+    baseline_id, headers = _start_pg_run(pg_sessions, pg_client)
+    with pg_sessions() as db:
+        while process_next_eval_step(db):
+            pass
+    set_body = {'name': 'service-de', 'version': 2, 'k_values': [1, 3], 'cases': CASES}
+    assert pg_client.post('/v1/golden-sets', json=set_body, headers=headers).status_code == 201
+    waiting = text(
+        'SELECT count(*) FROM pg_stat_activity '
+        'WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0'
+    )
+    deleted = []
+    with pg_sessions() as creator, pg_sessions() as observer:
+        golden_set_id = creator.scalar(select(GoldenSet.id).where(GoldenSet.version == 2))
+        run = EvalRun(
+            tenant_id='demo', installation_id=INSTALLATION, bot_id=BOT, golden_set_id=golden_set_id,
+            baseline_id=baseline_id, status='queued', config={'min_coverage': 0.8},
+        )
+        creator.add(run)
+        creator.flush()
+        deletion = threading.Thread(target=lambda: deleted.append(_delete_set(pg_client, headers).status_code))
+        deletion.start()
+        deadline = time.monotonic() + 10
+        while not observer.scalar(waiting) and time.monotonic() < deadline:
+            observer.rollback()
+            time.sleep(0.02)
+        assert deleted == []
+        creator.commit()
+        deletion.join(10)
+        run_id = run.id
+    assert deleted == [204]
+    with pg_sessions() as db:
+        while process_next_eval_step(db):
+            pass
+    finished = pg_client.get(f'/v1/eval/runs/{run_id}', headers=headers).json()
+    assert (finished['status'], finished['baseline_id'], finished['result']) == ('completed', None, 'inconclusive')

@@ -1,9 +1,11 @@
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left, insort
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import date
+from functools import reduce
 from itertools import accumulate, chain, combinations, islice, pairwise, product
 from operator import add, sub
+from struct import pack
 from typing import NamedTuple
 
 BOT = 'bot'
@@ -15,6 +17,8 @@ DIMENSIONS = (BOT, COLLECTION, METADATA_KEY, METADATA_VALUE)
 DAY_CUT_WEIGHT = 1
 WEEK_CUT_WEIGHT = 10**5
 MONTH_CUT_WEIGHT = 10**9
+LANE_BITS = 32
+MAX_VALUES_WITH_TIME_CUTS = 250
 
 Condition = tuple[str, str]
 Conditions = tuple[Condition, ...]
@@ -53,38 +57,47 @@ def cut_weight(before: date, after: date) -> int:
     return weight
 
 
+def without_implied_key(conditions: Iterable[Condition]) -> Conditions:
+    remaining = tuple(conditions)
+    if any(dimension == METADATA_VALUE for dimension, _ in remaining):
+        return tuple(condition for condition in remaining if condition[0] != METADATA_KEY)
+    return remaining
+
+
+def packed(values: Sequence[int]) -> int:
+    return int.from_bytes(pack(f'<{len(values)}I', *values), 'little')
+
+
 def protected_cuts(guards: Sequence[Guard], weights: Sequence[int | None], minimum: int) -> list[int]:
-    totals = [
-        (
-            list(accumulate(guard.counts, initial=0)),
-            None if guard.mixing is None else list(accumulate(guard.mixing, initial=0)),
-        )
-        for guard in dict.fromkeys(guards)
-    ]
-    scores = [(0, 0)]
-    previous = [0]
-    for end in range(1, len(weights) + 2):
-        blocked = []
-        for counts, mixing in totals:
-            first = bisect_right(counts, counts[end] - minimum)
-            if mixing is not None:
-                first = max(first, bisect_right(mixing, mixing[end] - minimum))
-            last = bisect_left(counts, counts[end])
-            if first < last:
-                blocked.append((first, last))
-        best = (-1, 0)
-        position = 0
-        for first, last in (*sorted(blocked), (end, end)):
-            if position < first:
-                best = max(best, max(scores[position:first]))
-            position = max(position, last)
-        score, start = best
-        previous.append(start)
-        weight = weights[end - 1] if end <= len(weights) else 0
-        scores.append((-1 if score < 0 or weight is None else score + weight, end))
-    if scores[-1][0] < 0:
+    whole_range = len(weights) + 1
+    unmixed = (0,) * whole_range
+    guards = list(dict.fromkeys(guards)) or [Guard(unmixed)]
+    counts, mixing = (
+        list(accumulate(map(packed, zip(*series)), initial=0))
+        for series in ([guard.counts for guard in guards], [guard.mixing or unmixed for guard in guards])
+    )
+    ones = packed((1,) * len(guards))
+    threshold = ones * minimum
+    flags = ones << LANE_BITS - 1
+
+    def is_blocked(start: int, end: int) -> bool:
+        inside = counts[end] - counts[start] | flags
+        mixed = mixing[end] - mixing[start] | flags
+        return bool(inside - ones & ~(inside - threshold) & ~(mixed - threshold) & flags)
+
+    candidates = [(0, 0)]
+    previous: dict[int, int] = {}
+    for end, weight in enumerate((*weights, 0), start=1):
+        if weight is None:
+            continue
+        for score, start in reversed(candidates):
+            if not is_blocked(start, end):
+                previous[end] = start
+                insort(candidates, (score + weight, end))
+                break
+    if whole_range not in previous:
         raise ValueError('the whole range is not publishable')
-    cuts = [len(weights) + 1]
+    cuts = [whole_range]
     while cuts[-1] > 0:
         cuts.append(previous[cuts[-1]])
     return cuts[::-1]
@@ -225,7 +238,7 @@ class PopulationDisclosure:
         if conditions not in self._guards:
             relevant: list[Guard] | None = []
             for guard in chain(self._value_guards(conditions), self._overlap_guards(conditions)):
-                if not any(0 < count < self._minimum for count in guard.counts):
+                if min(filter(None, guard.counts), default=self._minimum) >= self._minimum:
                     continue
                 if 0 < sum(guard.counts) < self._minimum and (
                     guard.mixing is None or sum(guard.mixing) < self._minimum
@@ -237,28 +250,31 @@ class PopulationDisclosure:
         return self._guards[conditions]
 
     def _value_guards(self, conditions: Conditions) -> Iterator[Guard]:
+        used = {dimension for dimension, _ in conditions}
         for index, condition in enumerate(conditions):
             dimension, value = condition
             others = conditions[:index] + conditions[index + 1 :]
             ranking = self._ranking(dimension)
             for flags in product((True, False), repeat=len(others)):
+                excluded = {other[0] for other, chosen in zip(others, flags) if not chosen}
+                if METADATA_KEY in excluded and METADATA_VALUE in used - excluded:
+                    continue
                 kept = [
-                    (sign, tuple(other for other, chosen in zip(others, choice) if chosen))
-                    for choice in product((True, False), repeat=len(others))
+                    (sign, without_implied_key(other for other, chosen in zip(others, choice) if chosen))
+                    for choice in product((False, True), repeat=len(others))
                     if all(chosen or not flag for chosen, flag in zip(choice, flags))
                     for sign in ((-1) ** sum(chosen and not flag for chosen, flag in zip(choice, flags)),)
                 ]
                 matching = [
-                    (sign, tuple(entry for entry in conditions if entry in region or entry == condition))
+                    (sign, without_implied_key(entry for entry in conditions if entry in region or entry == condition))
                     for sign, region in kept
                 ]
 
                 def signed(regions: list[tuple[int, Conditions]], read: Callable[[Conditions], Series]) -> Series:
-                    if len(regions) == 1:
-                        return read(regions[0][1])
-                    return tuple(
-                        sum(column)
-                        for column in zip(*([sign * count for count in read(region)] for sign, region in regions))
+                    return reduce(
+                        lambda series, entry: (total if entry[0] > 0 else difference)(series, read(entry[1])),
+                        regions[1:],
+                        read(regions[0][1]),
                     )
 
                 context = signed(kept, self._region_series)
@@ -267,8 +283,6 @@ class PopulationDisclosure:
                     kept,
                     lambda region: self._series_with_one_of_the_largest(region, dimension, ranking[value]),
                 )
-                yield Guard(matched)
-                yield Guard(difference(context, matched))
                 yield Guard(difference(context, single))
                 for larger in islice(ranking, ranking[value]):
 
@@ -277,31 +291,29 @@ class PopulationDisclosure:
 
                     present = signed(kept, read_larger)
                     both = signed(matching, read_larger)
-                    disagreement = tuple(a + b - 2 * c for a, b, c in zip(matched, present, both))
+                    disagreement = total(difference(matched, both), difference(present, both))
                     yield Guard(present)
                     yield Guard(disagreement)
                     yield Guard(difference(context, disagreement))
 
     def _overlap_guards(self, conditions: Conditions) -> Iterator[Guard]:
         depth = max(DIMENSIONS.index(dimension) for dimension, _ in conditions)
-        used = {dimension for dimension, _ in conditions}
-        partitions = [
-            dimension
-            for dimension in (BOT, COLLECTION)
-            if dimension not in used and DIMENSIONS.index(dimension) < depth
-        ]
-        inside = self._region_series(conditions)
+        chosen = without_implied_key(conditions)
+        inside = self._region_series(chosen)
         for size in range(len(conditions)):
             for relaxed in combinations(conditions, size):
-                excluded = difference(self._region_series(relaxed), inside)
+                excluded = difference(self._region_series(without_implied_key(relaxed)), inside)
                 if not any(excluded):
                     continue
                 yield Guard(tuple(map(min, inside, excluded)))
-                for dimension in partitions:
-                    inside_parts = self._series_by_part(conditions, dimension)
+                lifted = {dimension for dimension, _ in set(conditions) - set(relaxed)}
+                for dimension in (BOT, COLLECTION):
+                    if dimension in lifted or DIMENSIONS.index(dimension) >= depth:
+                        continue
+                    inside_parts = self._series_by_part(chosen, dimension)
                     sides = [
                         (inside_part, difference(part_series, inside_part))
-                        for part, part_series in self._series_by_part(relaxed, dimension).items()
+                        for part, part_series in self._series_by_part(without_implied_key(relaxed), dimension).items()
                         for inside_part in (inside_parts.get(part, self._empty),)
                     ]
                     mixing = tuple(sum(column) for column in zip(*(map(min, *side) for side in sides)))
@@ -316,6 +328,9 @@ class PopulationDisclosure:
             if len(conditions) == 1:
                 dimension, value = conditions[0]
                 ranking = self._ranking(dimension)
+                if ranking[value] >= MAX_VALUES_WITH_TIME_CUTS:
+                    self._cuts[conditions] = frozenset((0, len(self._days)))
+                    return self._cuts[conditions]
                 parents = [((dimension, larger),) for larger in islice(ranking, ranking[value])]
             else:
                 parents = [conditions[:index] + conditions[index + 1 :] for index in range(len(conditions))]

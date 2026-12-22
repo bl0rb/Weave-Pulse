@@ -1,10 +1,11 @@
 import threading
 import time
 
+import pytest
 from sqlalchemy import select
 
 from app import worker
-from app.core.config import settings
+from app.core.config import DEFAULT_SECRET_KEY, settings
 from app.core.db import SessionLocal
 from app.models.models import Answer
 from tests.conftest import client, load_fixture, post_event
@@ -48,3 +49,10 @@ def test_role_events_runs_no_eval_step(monkeypatch):
     assert calls == []
     assert worker.main(['--once', '--role', 'eval']) == 0
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('role', ['events', 'eval', 'all'])
+def test_worker_refuses_an_insecure_secret_key(monkeypatch, role):
+    monkeypatch.setattr(settings, 'secret_key', DEFAULT_SECRET_KEY)
+    with pytest.raises(RuntimeError, match='PULSE_SECRET_KEY'):
+        worker.main(['--once', '--role', role])

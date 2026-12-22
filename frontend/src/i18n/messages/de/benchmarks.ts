@@ -28,6 +28,7 @@ export const benchmarks = {
   'run.id': 'Lauf-ID',
   'run.baseline': 'Vergleichslauf',
   'run.noBaseline': 'Keiner',
+  'run.baselineDeleted': 'Gelöscht',
   'run.minCoverage': 'Mindestabdeckung',
   'run.progress': 'Fortschritt',
   'run.progressValue': '{measured} von {cases} Fragen',
@@ -44,6 +45,8 @@ export const benchmarks = {
   'runError.target_invalid': 'Das Weave-Ziel ist fehlerhaft eingerichtet.',
   'runError.target_token_missing': 'Für das Weave-Ziel fehlt das Zugangstoken auf dem Server.',
   'runError.weave_auth_failed': 'Weave hat das Zugangstoken abgelehnt.',
+  'runError.weave_unavailable': 'Weave war nicht erreichbar. Der Lauf wurde deshalb beendet.',
+  'runError.nothing_measured': 'Keine Frage konnte gemessen werden.',
   'runError.benchmark_unsupported':
     'Weave hat die Benchmark-Kennzeichnung nicht bestätigt. Ohne sie würden die Fragen als echte Nutzung zählen.',
   'runError.internal_error': 'Interner Fehler im Pulse-Dienst.',
@@ -61,6 +64,7 @@ export const benchmarks = {
   'measurement.outcome': 'Antwortergebnis',
   'measurement.chat': 'Chat-Kontext',
   'measurement.search': 'Suche',
+  'measurement.required_facts': 'Erforderliche Fakten',
 
   'metrics.title': 'Kennzahlen',
   'metrics.pending': 'Kennzahlen gibt es, sobald der Lauf abgeschlossen ist.',
@@ -154,13 +158,21 @@ export const benchmarks = {
   'set.showRuns': 'Läufe anzeigen',
   'set.casesTitle': 'Fragen',
   'set.casesHint':
-    'Erwartete Ergebnisse und Quellen werden gemessen. Erforderliche Fakten sind gespeichert, werden aber noch nicht geprüft.',
+    'Erwartete Ergebnisse und Quellen werden gemessen. Erforderliche Fakten sind gespeichert, werden aber noch nicht geprüft; im Vergleich gelten solche Fragen als unvollständig.',
   'set.queryId': 'ID',
   'set.question': 'Frage',
   'set.expectedOutcome': 'Erwartetes Ergebnis',
   'set.expectedSources': 'Erwartete Quellen',
   'set.requiredFacts': 'Erforderliche Fakten',
   'set.labels': 'Merkmale',
+  'set.delete': 'Fragensatz löschen',
+  'set.deleteTitle': 'Fragensatz {name} v{version} löschen?',
+  'set.deleteText': 'Diese Version wird endgültig gelöscht, zusammen mit:',
+  'set.deleteCases': 'einer Frage und ihrer Erwartung|{count} Fragen und ihren Erwartungen',
+  'set.deleteRuns': 'allen Läufen mit dieser Version und ihren Ergebnissen',
+  'set.deleteBaselines':
+    'Läufe anderer Versionen behalten ihren gespeicherten Vergleich, auch wenn der Vergleichslauf dabei gelöscht wird.',
+  'set.deleteConfirm': 'Endgültig löschen',
 
   'upload.title': 'Fragensatz hochladen',
   'upload.intro':
@@ -240,4 +252,5 @@ export const benchmarks = {
   'excluded.not_in_candidate': 'In diesem Lauf nicht enthalten',
   'excluded.not_measured': 'In diesem Lauf nicht gemessen',
   'excluded.measurement_error': 'Messung in einem der Läufe fehlgeschlagen',
+  'excluded.no_expectation': 'Ohne erwartetes Ergebnis, erwartete Quellen oder erforderliche Fakten',
 } as const;

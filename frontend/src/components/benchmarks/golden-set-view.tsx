@@ -2,12 +2,14 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
-import { Play } from 'lucide-react';
+import { useRouter } from 'next/navigation';
+import { Play, Trash2 } from 'lucide-react';
 import { BackLink } from '@/components/back-link';
 import { ScopeGate } from '@/components/shell/view-gate';
 import { StateBadge } from '@/components/ui/badge';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { CursorPagination, DataTable, type Column } from '@/components/ui/data-table';
+import { ConfirmDialog } from '@/components/ui/dialog';
 import { Facts, Page, Panel } from '@/components/ui/page';
 import { ErrorState, LoadingState } from '@/components/ui/states';
 import { useI18n } from '@/i18n/provider';
@@ -34,7 +36,9 @@ function Lines({ values }: { values: string[] }) {
 
 export function GoldenSetView({ name, version }: { name: string; version: number }) {
   const { t, formatDateTime, formatNumber } = useI18n();
+  const router = useRouter();
   const [starting, setStarting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const { data: set, error, loading, reload } = useResource(`${name}/${version}`, (signal) =>
     pulse.getGoldenSet(name, version, signal),
   );
@@ -69,18 +73,26 @@ export function GoldenSetView({ name, version }: { name: string; version: number
     <Page
       title={t('benchmarks.setVersion', { name, version })}
       actions={
-        <ScopeGate scope="eval:run">
-          <Link
-            className={buttonVariants({ variant: 'outline' })}
-            href={`${BENCHMARKS_PATH}?golden_set=${encodeURIComponent(name)}`}
-          >
-            {t('benchmarks.set.showRuns')}
-          </Link>
-          <Button type="button" onClick={() => setStarting(true)} disabled={!set}>
-            <Play size={16} aria-hidden="true" />
-            {t('benchmarks.startRun')}
-          </Button>
-        </ScopeGate>
+        <>
+          <ScopeGate scope="quality:admin">
+            <Button type="button" variant="outline" onClick={() => setDeleting(true)} disabled={!set}>
+              <Trash2 size={16} aria-hidden="true" />
+              {t('benchmarks.set.delete')}
+            </Button>
+          </ScopeGate>
+          <ScopeGate scope="eval:run">
+            <Link
+              className={buttonVariants({ variant: 'outline' })}
+              href={`${BENCHMARKS_PATH}?golden_set=${encodeURIComponent(name)}`}
+            >
+              {t('benchmarks.set.showRuns')}
+            </Link>
+            <Button type="button" onClick={() => setStarting(true)} disabled={!set}>
+              <Play size={16} aria-hidden="true" />
+              {t('benchmarks.startRun')}
+            </Button>
+          </ScopeGate>
+        </>
       }
     >
       <BackLink fallbackHref={BENCHMARKS_PATH} fallbackLabel={t('benchmarks.back')} />
@@ -118,6 +130,25 @@ export function GoldenSetView({ name, version }: { name: string; version: number
         </>
       )}
       {starting && <StartRunDialog goldenSet={{ name, version }} onClose={() => setStarting(false)} />}
+      {deleting && set && (
+        <ConfirmDialog
+          danger
+          title={t('benchmarks.set.deleteTitle', { name, version })}
+          confirmLabel={t('benchmarks.set.deleteConfirm')}
+          onClose={() => setDeleting(false)}
+          onConfirm={async () => {
+            await pulse.deleteGoldenSet(name, version);
+            router.replace(BENCHMARKS_PATH);
+          }}
+        >
+          <p>{t('benchmarks.set.deleteText')}</p>
+          <ul className="my-2 list-disc pl-5">
+            <li>{t('benchmarks.set.deleteCases', { count: set.case_count })}</li>
+            <li>{t('benchmarks.set.deleteRuns')}</li>
+          </ul>
+          <p>{t('benchmarks.set.deleteBaselines')}</p>
+        </ConfirmDialog>
+      )}
     </Page>
   );
 }

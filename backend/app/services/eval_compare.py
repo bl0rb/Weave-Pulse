@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 
-from app.services.eval_metrics import SCORE_EPSILON, score_keys
+from app.services.eval_metrics import SCORE_EPSILON, rank_scores, score_keys
 
 MEASUREMENTS = ('chat', 'search')
 TRACKED_VERSIONS = ('bot_version',)
@@ -28,6 +28,10 @@ def _comparable_pair(baseline, candidate, name: str) -> tuple[dict, dict] | None
     return before, after
 
 
+def has_expectation(case) -> bool:
+    return bool(case.expected_outcome or case.expected_lineage_ids or case.required_facts)
+
+
 def unmeasured(result) -> bool:
     return result.status == 'error' and not result.metrics and result.outcome is None
 
@@ -38,8 +42,31 @@ def call_failed(result, call: str) -> bool:
     )
 
 
+def _ranked_ids(entry: dict) -> list[str]:
+    return entry.get('ranked_ids') or []
+
+
+def _comparable_scores(
+    case, before: dict, after: dict, k_values: Sequence[int]
+) -> tuple[dict[str, float], dict[str, float]]:
+    both_complete = bool(before.get('complete') and after.get('complete'))
+    mrr_depth = None if both_complete else max(k_values)
+    old, new = (
+        rank_scores(
+            _ranked_ids(entry),
+            case.expected_lineage_ids,
+            k_values,
+            complete=bool(entry.get('complete')),
+            mrr_depth=mrr_depth,
+        )
+        for entry in (before, after)
+    )
+    return old, new
+
+
 def _source_changes(before: dict, after: dict) -> dict | None:
-    before_ids, after_ids = before.get('ranked_ids') or [], after.get('ranked_ids') or []
+    depth = min((len(_ranked_ids(entry)) for entry in (before, after) if not entry.get('complete')), default=None)
+    before_ids, after_ids = _ranked_ids(before)[:depth], _ranked_ids(after)[:depth]
     if before_ids == after_ids:
         return None
     return {
@@ -92,6 +119,8 @@ def compare_case(case, baseline, candidate, k_values: Sequence[int]) -> dict:
             )
             regressed = regressed or before
             improved = improved or after
+    if case.required_facts and 'not_applicable' in (baseline.required_facts_status, candidate.required_facts_status):
+        missing.append('required_facts')
 
     for name in MEASUREMENTS:
         required = name == 'chat' and bool(case.expected_lineage_ids)
@@ -105,10 +134,13 @@ def compare_case(case, baseline, candidate, k_values: Sequence[int]) -> dict:
             sources_changed[name] = changed
         if not case.expected_lineage_ids:
             continue
+        old_scores, new_scores = _comparable_scores(case, before, after, k_values)
+        if any(key not in old_scores or key not in new_scores for key in keys):
+            missing.append(name)
         for key in keys:
-            old, new = before.get(key), after.get(key)
-            if old is None or new is None:
+            if key not in old_scores or key not in new_scores:
                 continue
+            old, new = old_scores[key], new_scores[key]
             if new < old - SCORE_EPSILON:
                 regressed = True
             elif new > old + SCORE_EPSILON:
@@ -157,10 +189,11 @@ def _metric_deltas(pairs: list[tuple], k_values: Sequence[int]) -> dict:
             pair = _comparable_pair(baseline, candidate, name)
             if pair is None:
                 continue
+            old_scores, new_scores = _comparable_scores(case, *pair, k_values)
             for key, (old_values, new_values) in values.items():
-                if pair[0].get(key) is not None and pair[1].get(key) is not None:
-                    old_values.append(pair[0][key])
-                    new_values.append(pair[1][key])
+                if key in old_scores and key in new_scores:
+                    old_values.append(old_scores[key])
+                    new_values.append(new_scores[key])
         deltas[name] = {key: _delta(old, new) for key, (old, new) in values.items()}
     outcome_pairs = [
         (baseline.outcome_matched, candidate.outcome_matched)
@@ -198,7 +231,9 @@ def compare_runs(
     for case in candidate_cases:
         candidate = candidate_by_case.get(case.id)
         baseline = baseline_by_query.get(case.query_id)
-        if candidate is None:
+        if not has_expectation(case):
+            excluded.append({'query_id': case.query_id, 'reason': 'no_expectation'})
+        elif candidate is None:
             excluded.append({'query_id': case.query_id, 'reason': 'not_measured'})
         elif baseline is None:
             excluded.append({'query_id': case.query_id, 'reason': 'not_in_baseline'})

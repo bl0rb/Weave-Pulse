@@ -1,3 +1,4 @@
+import pytest
 from sqlalchemy import select
 
 from app import cli
@@ -47,6 +48,15 @@ def test_reader_token_with_collections(capsys):
 def test_writer_token_requires_installation(capsys):
     assert cli.main(['create-token', '--label', 'x', '--tenant', 'demo', '--scope', 'events:write']) == 1
     assert 'installation' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('days', ['0', '-1'])
+def test_token_lifetime_below_one_day_is_refused(capsys, days):
+    arguments = ['create-token', '--label', 'x', '--tenant', 'demo', '--scope', 'analytics:read', '--expires-days']
+    assert cli.main([*arguments, days]) == 1
+    assert 'expires_days' in capsys.readouterr().err
+    with SessionLocal() as db:
+        assert db.scalar(select(ApiToken)) is None
 
 
 def test_revoke_unknown_token(capsys):

@@ -45,6 +45,7 @@ export function errorFromBody(status: number, body: unknown): PulseApiError {
 }
 
 export async function readPulseResponse<T>(response: Response): Promise<T> {
+  if (response.status === 204) return undefined as T;
   const body: unknown = await response.json().catch(() => undefined);
   if (!response.ok) throw errorFromBody(response.status, body);
   if (body === undefined) throw new PulseApiError(response.status, 'unexpected');

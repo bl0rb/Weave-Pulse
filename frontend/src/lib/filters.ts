@@ -32,6 +32,10 @@ export function isDay(value: string | null | undefined): value is string {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(value);
 }
 
+export function utcDay(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
 export function shiftDay(day: string, days: number): string {
   return new Date(Date.parse(`${day}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10);
 }
@@ -46,7 +50,7 @@ export function dayCount({ from, to }: Pick<Filters, 'from' | 'to'>): number {
 }
 
 export function presetDays(range: RangePreset, now: Date): { from: string; to: string } {
-  const today = now.toISOString().slice(0, 10);
+  const today = utcDay(now);
   const week = shiftDay(today, -((now.getUTCDay() + 6) % 7));
   switch (range) {
     case 'this-week':
@@ -101,6 +105,12 @@ export function parseFilters(
     metadataKey,
     metadataValue: metadataKey ? text(PARAMS.metadataValue) : null,
   };
+}
+
+export function changeFilters(current: Filters, change: Partial<Filters>): Filters {
+  const next = { ...current, ...change };
+  if (next.from <= next.to) return next;
+  return change.to === undefined ? { ...next, to: next.from } : { ...next, from: next.to };
 }
 
 export function writeFilters(

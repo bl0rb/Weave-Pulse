@@ -1,23 +1,12 @@
 import { dayCount, previousDays, type Filters } from '@/lib/filters';
-import type {
-  AnalyticsSummary,
-  AnswerFilterQuery,
-  AnswerSummary,
-  CursorPage,
-  Granularity,
-  MetricBlock,
-  Outcome,
-  PageQuery,
-} from '@/lib/pulse-types';
+import type { AnalyticsSummary, AnswerListQuery, Granularity, MetricBlock } from '@/lib/pulse-types';
 
 export const GAP_KINDS = ['no_context', 'clarify', 'negative'] as const;
 export type GapKind = (typeof GAP_KINDS)[number];
 
 export const GAP_PARAM = 'gap';
-export const GAP_PAGE_SIZE = 25;
-const MAX_REQUESTS_PER_PAGE = 10;
 
-const KIND_FILTERS: Record<GapKind, { outcome?: Outcome; rating?: 'negative' }> = {
+export const GAP_KIND_FILTERS: Record<GapKind, Pick<AnswerListQuery, 'outcome' | 'rating'>> = {
   no_context: { outcome: 'no_context' },
   clarify: { outcome: 'clarify' },
   negative: { rating: 'negative' },
@@ -91,30 +80,4 @@ export function gapGranularity(range: Pick<Filters, 'from' | 'to'>): Granularity
   const days = dayCount(range);
   if (days <= 14) return 'day';
   return days <= 184 ? 'week' : 'month';
-}
-
-type ListAnswers = (query: AnswerFilterQuery & PageQuery, signal?: AbortSignal) => Promise<CursorPage<AnswerSummary>>;
-
-export async function loadGapAnswers(
-  listAnswers: ListAnswers,
-  filters: AnswerFilterQuery,
-  kind: GapKind,
-  cursor: string | undefined,
-  signal?: AbortSignal,
-): Promise<CursorPage<AnswerSummary>> {
-  const items: AnswerSummary[] = [];
-  let next: string | null = cursor ?? null;
-  for (let request = 0; request < MAX_REQUESTS_PER_PAGE; request += 1) {
-    const query = {
-      ...filters,
-      ...KIND_FILTERS[kind],
-      cursor: next ?? undefined,
-      limit: GAP_PAGE_SIZE - items.length,
-    };
-    const page = await listAnswers(query, signal);
-    items.push(...page.items.filter((answer) => answer.purpose === 'production' && !answer.is_benchmark));
-    next = page.next_cursor;
-    if (next === null || items.length >= GAP_PAGE_SIZE) break;
-  }
-  return { items, next_cursor: next };
 }

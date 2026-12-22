@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -18,6 +20,7 @@ from tests.conftest import (
     make_token,
     new_uuid,
     otlp_request,
+    parse_logs_response,
     post_event,
     post_logs,
 )
@@ -287,6 +290,8 @@ def test_deeply_nested_json_is_400(writer_token):
         (('data', 'duration_ms'), 2**63),
         (('data', 'ttft_ms'), 2**63),
         (('schema_version',), '1.' + '0' * 20),
+        (('data', 'sources', 0, 'score'), 10**309),
+        (('data', 'sources', 0, 'score'), -(10**309)),
     ],
 )
 def test_values_beyond_storage_range_are_422(writer_token, path, value):
@@ -298,6 +303,88 @@ def test_values_beyond_storage_range_are_422(writer_token, path, value):
     response = post_event(client, writer_token, envelope)
     assert (response.status_code, response.json()['code']) == (422, 'schema_invalid'), response.text
     assert _count(EventInbox) == 0
+
+
+def _nested(depth: int) -> list:
+    value: list = []
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    ('path', 'value'),
+    [
+        (('data', 'bot_id'), 'a\x00b'),
+        (('data', 'sources', 0, 'metadata'), {'tags': ['a\x00b']}),
+        (('data', 'unknown'), {'a\x00b': 1}),
+        (('data', 'unknown'), _nested(500)),
+        (('collection_scope',), _nested(500)),
+        (('event_id',), '4f1c4ad6-3a10-4d0e-9f86-0a9a3f8f7c11\n'),
+        (('answer_id',), '857f90ed-11df-45a3-bdb7-2e961106d318\n'),
+        (('trace_id',), 'a' * 32 + '\n'),
+        (('occurred_at',), '2026-12-21T10:30:00Z\n'),
+        (('schema_version',), '1.0\n'),
+    ],
+)
+def test_values_the_storage_cannot_take_are_422(writer_token, path, value):
+    envelope = _fresh_completed()
+    target = envelope
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    record = parse_logs_response(post_logs(client, writer_token, otlp_request([envelope], times=[0]))).partial_success
+    assert record.rejected_log_records == 1 and 'schema_invalid' in record.error_message
+    if path != ('event_id',):
+        response = post_event(client, writer_token, envelope)
+        assert (response.status_code, response.json()['code']) == (422, 'schema_invalid'), response.text
+    assert _count(EventInbox) == 0
+
+
+def test_mixed_collection_scope_is_rejected_quickly(writer_token):
+    envelope = _fresh_completed()
+    envelope['collection_scope'] = [index if index % 2 else str(index) for index in range(30_000)]
+    started = time.monotonic()
+    response = post_event(client, writer_token, envelope)
+    assert (response.status_code, response.json()['code']) == (422, 'schema_invalid')
+    assert time.monotonic() - started < 5
+
+
+def test_moderate_nesting_of_unknown_fields_is_accepted(writer_token):
+    envelope = _fresh_completed()
+    envelope['data']['unknown'] = _nested(40)
+    assert post_event(client, writer_token, envelope).status_code == 202
+
+
+@pytest.mark.parametrize('path', ['/v1/events', '/v1/logs'])
+def test_stalled_body_is_answered_with_a_retryable_503(writer_token, monkeypatch, path):
+    monkeypatch.setattr(settings, 'request_body_timeout_seconds', 0.05)
+    sent = []
+
+    async def exchange():
+        messages = [{'type': 'http.request', 'body': b'{', 'more_body': True}]
+
+        async def receive():
+            if messages:
+                return messages.pop(0)
+            await asyncio.sleep(5)
+            return {'type': 'http.disconnect'}
+
+        async def send(message):
+            sent.append(message)
+
+        headers = {'authorization': f'Bearer {writer_token}', 'content-type': 'application/json', 'idempotency-key': 'x'}
+        await app({
+            'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'POST', 'scheme': 'http',
+            'path': path, 'raw_path': path.encode(), 'query_string': b'', 'root_path': '',
+            'headers': [(name.encode(), value.encode()) for name, value in headers.items()],
+            'client': ('testclient', 1), 'server': ('testserver', 80),
+        }, receive, send)
+
+    asyncio.run(exchange())
+    assert sent[0]['status'] == 503
+    assert dict(sent[0]['headers'])[b'retry-after'] == b'5'
+    assert json.loads(sent[1]['body'])['code'] == 'body_timeout'
 
 
 def test_feedback_revision_beyond_storage_range_is_422(writer_token):

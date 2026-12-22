@@ -60,6 +60,8 @@ export const overview: Record<keyof typeof de, string> = {
   'groups.collection': 'Knowledge space',
   'groups.metadata': 'Metadata “{key}”',
   'groups.metadataHint': 'Grouping by metadata becomes available once a metadata key is set in the filter above.',
+  'groups.collectionHint': 'Grouping by knowledge space is available while none is set in the filter above.',
+  'groups.useBot': 'Group by bot',
   'groups.multiHint': 'One answer can count towards several rows.',
   'groups.empty': 'No groups for this selection',
   latencyP50: 'Response time P50',

@@ -116,7 +116,7 @@ export function FilterBar({
   children,
 }: {
   filters: Filters;
-  onChange: (filters: Filters) => void;
+  onChange: (change: Partial<Filters>) => void;
   onReset: () => void;
   botOptions?: readonly string[];
   metadata?: boolean;
@@ -124,12 +124,11 @@ export function FilterBar({
 }) {
   const { t } = useI18n();
   const { me } = useSession();
-  const patch = (change: Partial<Filters>) => onChange({ ...filters, ...change });
   return (
     <section className="portal-panel pulse-filter-bar" aria-label={t('common.filters.label')}>
       <label>
         {t('common.filters.range')}
-        <select value={filters.range} onChange={(event) => patch({ range: event.target.value as FilterRange })}>
+        <select value={filters.range} onChange={(event) => onChange({ range: event.target.value as FilterRange })}>
           {[...RANGE_PRESETS, 'custom' as const].map((range) => (
             <option key={range} value={range}>
               {t(`common.filters.range.${range}`)}
@@ -142,12 +141,12 @@ export function FilterBar({
           <DayFilter
             label={t('common.filters.from')}
             value={filters.from}
-            onCommit={(from) => patch({ from, to: from > filters.to ? from : filters.to })}
+            onCommit={(from) => onChange({ from })}
           />
           <DayFilter
             label={t('common.filters.to')}
             value={filters.to}
-            onCommit={(to) => patch({ from: to < filters.from ? to : filters.from, to })}
+            onCommit={(to) => onChange({ to })}
           />
         </>
       )}
@@ -157,7 +156,7 @@ export function FilterBar({
           value={filters.installationId}
           options={me.installations}
           anyLabel={null}
-          onChange={(installationId) => patch({ installationId })}
+          onChange={(installationId) => onChange({ installationId })}
         />
       )}
       {botOptions ? (
@@ -165,21 +164,21 @@ export function FilterBar({
           label={t('common.filters.bot')}
           value={filters.botId}
           options={botOptions}
-          onChange={(botId) => patch({ botId })}
+          onChange={(botId) => onChange({ botId })}
         />
       ) : (
         <TextFilter
           label={t('common.filters.botExact')}
           value={filters.botId}
           placeholder={t('common.all')}
-          onCommit={(botId) => patch({ botId })}
+          onCommit={(botId) => onChange({ botId })}
         />
       )}
       <SelectFilter
         label={t('common.filters.collection')}
         value={filters.collection}
         options={me.allowed_collections}
-        onChange={(collection) => patch({ collection })}
+        onChange={(collection) => onChange({ collection })}
       />
       {metadata && (
         <>
@@ -187,16 +186,14 @@ export function FilterBar({
             label={t('common.filters.metadataKey')}
             value={filters.metadataKey}
             placeholder="document_type"
-            onCommit={(metadataKey) =>
-              patch({ metadataKey, metadataValue: metadataKey ? filters.metadataValue : null })
-            }
+            onCommit={(metadataKey) => onChange({ metadataKey })}
           />
           <TextFilter
             label={t('common.filters.metadataValue')}
             value={filters.metadataValue}
             placeholder={t('common.filters.anyValue')}
             disabled={!filters.metadataKey}
-            onCommit={(metadataValue) => patch({ metadataValue })}
+            onCommit={(metadataValue) => onChange({ metadataValue })}
           />
         </>
       )}

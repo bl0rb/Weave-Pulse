@@ -2,13 +2,15 @@ import hashlib
 import json
 import math
 import re
+import sys
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
+from jsonschema.validators import extend
 
 from app.core.config import settings
 
@@ -25,6 +27,8 @@ INT32_MAX = 2**31 - 1
 INT64_MAX = 2**63 - 1
 INT64_DATA_FIELDS = ('duration_ms', 'ttft_ms', 'input_tokens', 'output_tokens')
 INT32_DATA_FIELDS = ('revision',)
+MAX_NESTING_DEPTH = 64
+TRAILING_ANCHOR_RE = re.compile(r'(?<!\\)\$$')
 
 
 class EventRejected(Exception):
@@ -61,12 +65,20 @@ class ValidatedEvent:
         return envelope
 
 
+def _strict_pattern(validator, pattern: str, instance: Any, schema: dict[str, Any]):
+    if validator.is_type(instance, 'string') and not re.search(TRAILING_ANCHOR_RE.sub(r'\\Z', pattern), instance):
+        yield ValidationError(f'does not match {pattern!r}')
+
+
+EventValidator = extend(Draft202012Validator, {'pattern': _strict_pattern})
+
+
 @lru_cache(maxsize=4)
 def _validator(schema_path: str) -> Draft202012Validator:
     with open(schema_path, encoding='utf-8') as handle:
         schema = json.load(handle)
     Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(schema)
+    return EventValidator(schema)
 
 
 def event_validator() -> Draft202012Validator:
@@ -131,10 +143,12 @@ def validate_envelope(envelope: dict[str, Any], *, now: datetime | None = None) 
             raise EventRejected(
                 422, 'unsupported_schema_version', f'Schema major version {match["major"]} is not supported'
             )
-    errors = sorted(event_validator().iter_errors(envelope), key=lambda error: list(error.absolute_path))
-    if errors:
-        first = errors[0]
-        raise EventRejected(422, 'schema_invalid', f'{first.json_path}: {first.validator} constraint failed')
+    problem = _unstorable_reason(envelope)
+    if problem is not None:
+        raise EventRejected(422, 'schema_invalid', f'$: {problem}')
+    error = next(event_validator().iter_errors(envelope), None)
+    if error is not None:
+        raise EventRejected(422, 'schema_invalid', f'{error.json_path}: {error.validator} constraint failed')
     out_of_range = _out_of_range_path(envelope)
     if out_of_range is not None:
         raise EventRejected(422, 'schema_invalid', f'{out_of_range}: value is out of range')
@@ -163,8 +177,25 @@ def validate_envelope(envelope: dict[str, Any], *, now: datetime | None = None) 
     )
 
 
+def _unstorable_reason(envelope: dict[str, Any]) -> str | None:
+    pending: list[tuple[Any, int]] = [(envelope, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if isinstance(value, str):
+            if '\x00' in value:
+                return 'contains a NUL character'
+        elif isinstance(value, (dict, list)):
+            if depth > MAX_NESTING_DEPTH:
+                return 'is nested too deeply'
+            if isinstance(value, dict):
+                pending.extend((key, depth) for key in value)
+                value = value.values()
+            pending.extend((item, depth + 1) for item in value)
+    return None
+
+
 def _exceeds(value: Any, limit: int) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > limit
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) > limit
 
 
 def _out_of_range_path(envelope: dict[str, Any]) -> str | None:
@@ -182,6 +213,8 @@ def _out_of_range_path(envelope: dict[str, Any]) -> str | None:
     for index, source in enumerate(sources if isinstance(sources, list) else []):
         if isinstance(source, dict) and _exceeds(source.get('rank'), INT32_MAX):
             return f'$.data.sources[{index}].rank'
+        if isinstance(source, dict) and _exceeds(source.get('score'), sys.float_info.max):
+            return f'$.data.sources[{index}].score'
     return None
 
 

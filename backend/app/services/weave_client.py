@@ -1,3 +1,4 @@
+import json
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -13,6 +14,8 @@ BENCHMARK_PURPOSE = 'benchmark'
 BENCHMARK_NOT_ALLOWED = 'benchmark_not_allowed'
 OUTCOMES = frozenset({'answered', 'clarify', 'no_context', 'refused', 'other'})
 DEFAULT_TIMEOUT_SECONDS = 900.0
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+SEARCH_CANDIDATES = 50
 UNSENT_TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 INDETERMINATE_STATUS_CODES = (500, 504)
 
@@ -188,9 +191,11 @@ def chat_versions(trace: dict) -> dict:
     }
 
 
-def _error_detail(response: httpx.Response) -> object:
+def _error_detail(content: bytes | None) -> object:
+    if content is None:
+        return None
     try:
-        body = response.json()
+        body = json.loads(content)
     except ValueError:
         return None
     return body.get('detail') if isinstance(body, dict) else None
@@ -214,6 +219,7 @@ class WeaveClient:
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
+        self._timeout_seconds = timeout_seconds
         self._http = httpx.Client(
             base_url=base_url.rstrip('/'),
             headers={'Authorization': f'Bearer {token}', 'Accept': 'application/json'},
@@ -237,7 +243,8 @@ class WeaveClient:
         headers = {RUN_ID_HEADER: str(run_id), QUERY_ID_HEADER: query_id}
         started = time.monotonic()
         try:
-            response = self._http.post(path, json=payload, headers=headers)
+            with self._http.stream('POST', path, json=payload, headers=headers) as response:
+                content = self._read(response, started + self._timeout_seconds)
         except httpx.TransportError as exc:
             timeout = isinstance(exc, httpx.TimeoutException)
             if not retry_safe and not isinstance(exc, UNSENT_TRANSPORT_ERRORS):
@@ -246,20 +253,31 @@ class WeaveClient:
         latency_ms = int((time.monotonic() - started) * 1000)
         purpose = response_purpose(response)
         try:
-            body = self._body(response, retry_safe)
+            body = self._body(response, content, retry_safe)
         except WeaveError as exc:
             exc.purpose = purpose
             raise
         return body, latency_ms, purpose
 
     @staticmethod
-    def _body(response: httpx.Response, retry_safe: bool) -> dict:
+    def _read(response: httpx.Response, deadline: float) -> bytes | None:
+        content = bytearray()
+        for chunk in response.iter_bytes():
+            if time.monotonic() > deadline:
+                raise httpx.ReadTimeout('total timeout exceeded')
+            content += chunk
+            if len(content) > MAX_RESPONSE_BYTES:
+                return None
+        return bytes(content)
+
+    @staticmethod
+    def _body(response: httpx.Response, content: bytes | None, retry_safe: bool) -> dict:
         status_code = response.status_code
         if not retry_safe and status_code in INDETERMINATE_STATUS_CODES:
             raise WeaveIndeterminate(f'server_error:{status_code}', f'HTTP {status_code}')
         if status_code == 429:
             raise WeaveRateLimited('HTTP 429', parse_retry_after(response.headers.get('retry-after')))
-        if status_code == 403 and _error_detail(response) == BENCHMARK_NOT_ALLOWED:
+        if status_code == 403 and _error_detail(content) == BENCHMARK_NOT_ALLOWED:
             raise WeaveBenchmarkUnsupported(BENCHMARK_NOT_ALLOWED)
         if status_code in (401, 403):
             raise WeaveAuthFailed(f'HTTP {status_code}')
@@ -267,18 +285,19 @@ class WeaveClient:
             raise WeaveUnavailable(f'HTTP {status_code}', parse_retry_after(response.headers.get('retry-after')))
         if status_code != 200:
             raise WeaveRejected(status_code)
+        if content is None:
+            raise WeaveInvalidResponse('response is too large')
         try:
-            body = response.json()
+            body = json.loads(content)
         except ValueError as exc:
             raise WeaveInvalidResponse('response is not JSON') from exc
         if not isinstance(body, dict):
             raise WeaveInvalidResponse('response is not an object')
         return body
 
-    def search(self, question: str, *, top_k: int, run_id: uuid.UUID, query_id: str) -> SearchMeasurement:
-        body, latency_ms, purpose = self._post(
-            '/v1/search', {'query': question, 'top_k': top_k}, run_id, query_id
-        )
+    def search(self, question: str, *, final_k: int, run_id: uuid.UUID, query_id: str) -> SearchMeasurement:
+        payload = {'query': question, 'top_k': SEARCH_CANDIDATES, 'final_k': final_k, 'dedupe': 'document'}
+        body, latency_ms, purpose = self._post('/v1/search', payload, run_id, query_id)
         try:
             hits = search_hits(body)
         except WeaveInvalidResponse as exc:

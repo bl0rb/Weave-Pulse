@@ -7,21 +7,22 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, not_, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.events import error_response
 from app.core.auth import Principal, require_scope
 from app.core.crypto import decrypt_content
 from app.core.db import get_db
-from app.models.models import OPAQUE_ID_LENGTH, Answer, AnswerCheck, AnswerContent, FeedbackHistory
+from app.models.models import OPAQUE_ID_LENGTH, Answer, AnswerCheck, AnswerContent, ErasureMarker, FeedbackHistory
 from app.services.access import (
     AnswerFilters,
     FilterRejected,
     answer_filter_clauses,
     answer_filter_params,
     as_utc,
-    matches_metadata,
+    metadata_filter_clauses,
+    production_answers,
     utc_iso,
     validate_filters,
     visible_answer_clauses,
@@ -34,7 +35,6 @@ router = APIRouter()
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
-METADATA_SCAN_CHUNK = 200
 MAX_CURSOR_LENGTH = 200
 NEGATIVE_RATINGS = tuple(rating for rating in KNOWN_RATINGS if rating not in POSITIVE_RATINGS)
 
@@ -49,7 +49,7 @@ def decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
         padded = cursor + '=' * (-len(cursor) % 4)
         occurred_at, answer_ref = json.loads(base64.urlsafe_b64decode(padded.encode('ascii')))
         return as_utc(datetime.fromisoformat(occurred_at)), uuid.UUID(answer_ref)
-    except (binascii.Error, UnicodeError, ValueError, TypeError) as exc:
+    except (binascii.Error, UnicodeError, ValueError, TypeError, AttributeError, OverflowError) as exc:
         raise FilterRejected(400, 'invalid_cursor', 'Cursor is not valid') from exc
 
 
@@ -89,44 +89,33 @@ def list_answers(
     filters: AnswerFilters = Depends(answer_filter_params),
     outcome: Literal['answered', 'clarify', 'no_context', 'refused', 'other'] | None = Query(None),
     rating: Literal['helpful', 'wrong', 'outdated', 'negative'] | None = Query(None),
+    scope: Literal['production', 'benchmark', 'all'] = Query('all'),
     cursor: str | None = Query(None, min_length=1, max_length=MAX_CURSOR_LENGTH),
     limit: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     principal: Principal = Depends(require_scope('answers:read')),
     db: Session = Depends(get_db),
 ):
     try:
-        validate_filters(principal, filters)
+        filters = validate_filters(principal, filters)
         position = decode_cursor(cursor) if cursor else None
     except FilterRejected as exc:
         return error_response(exc.status_code, exc.code, exc.detail)
 
-    query = select(Answer).where(*visible_answer_clauses(principal), *answer_filter_clauses(filters))
+    query = select(Answer).where(
+        *visible_answer_clauses(principal), *answer_filter_clauses(filters), *metadata_filter_clauses(filters)
+    )
     if outcome is not None:
         query = query.where(Answer.outcome == outcome)
     if rating is not None:
         query = query.where(Answer.feedback_rating.in_(NEGATIVE_RATINGS if rating == 'negative' else (rating,)))
-    needs_metadata = filters.metadata_key is not None
-    if needs_metadata:
-        query = query.options(selectinload(Answer.sources))
-    chunk_size = max(limit + 1, METADATA_SCAN_CHUNK) if needs_metadata else limit + 1
-
-    items: list[Answer] = []
-    while len(items) <= limit:
-        page = query
-        if position is not None:
-            occurred_at, answer_ref = position
-            page = page.where(
-                or_(Answer.occurred_at < occurred_at, and_(Answer.occurred_at == occurred_at, Answer.id < answer_ref))
-            )
-        rows = list(db.scalars(page.order_by(Answer.occurred_at.desc(), Answer.id.desc()).limit(chunk_size)))
-        for row in rows:
-            position = (as_utc(row.occurred_at), row.id)
-            if not needs_metadata or matches_metadata(row.sources, filters.metadata_key, filters.metadata_value):
-                items.append(row)
-                if len(items) > limit:
-                    break
-        if len(rows) < chunk_size:
-            break
+    if scope != 'all':
+        query = query.where(production_answers() if scope == 'production' else not_(production_answers()))
+    if position is not None:
+        occurred_at, answer_ref = position
+        query = query.where(
+            or_(Answer.occurred_at < occurred_at, and_(Answer.occurred_at == occurred_at, Answer.id < answer_ref))
+        )
+    items = list(db.scalars(query.order_by(Answer.occurred_at.desc(), Answer.id.desc()).limit(limit + 1)))
 
     next_cursor = encode_cursor(items[limit - 1]) if len(items) > limit else None
     return {'items': [answer_summary(answer) for answer in items[:limit]], 'next_cursor': next_cursor}
@@ -220,6 +209,14 @@ def get_answer(
     if len(matches) > 1:
         return error_response(409, 'installation_required', 'answer_id exists in several installations')
     answer = matches[0]
+    content_erased_at = answer.content_erased_at or db.scalar(
+        select(ErasureMarker.created_at).where(
+            ErasureMarker.tenant_id == answer.tenant_id,
+            ErasureMarker.installation_id == answer.installation_id,
+            ErasureMarker.answer_id == answer.answer_id,
+            ErasureMarker.scope == 'content',
+        )
+    )
 
     history = db.scalars(
         select(FeedbackHistory)
@@ -255,9 +252,9 @@ def get_answer(
         received_at=utc_iso(answer.received_at),
         updated_at=utc_iso(answer.updated_at),
         conflict_event_ids=list(answer.conflict_event_ids or ()),
-        content_erased_at=utc_iso(answer.content_erased_at),
+        content_erased_at=utc_iso(content_erased_at),
         sources=[_source_detail(source) for source in answer.sources],
-        checks=[_check_detail(check, include_content) for check in checks],
+        checks=[_check_detail(check, include_content and content_erased_at is None) for check in checks],
         check_status=checks[-1].status if checks else None,
         content=None,
     )
@@ -275,7 +272,7 @@ def get_answer(
     ]
 
     if include_content:
-        content = _answer_content(db, answer, datetime.now(timezone.utc))
+        content = _answer_content(db, answer, datetime.now(timezone.utc)) if content_erased_at is None else {}
         logger.info(
             'answer content read token_id=%s tenant_id=%s installation_id=%s answer_id=%s kinds=%s',
             principal.token_id,

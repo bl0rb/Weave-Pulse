@@ -1,13 +1,24 @@
+import asyncio
+import gc
 import gzip
 import json
+import threading
+import time
+import weakref
 
+import httpx
 import pytest
+from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from sqlalchemy import delete, func, select
 
+from app.api import otlp as otlp_api
+from app.core.config import settings
 from app.core.db import Base, SessionLocal, engine
+from app.main import app
 from app.models.models import EventInbox
-from app.services.event_validation import parse_utc_timestamp
+from app.services.event_validation import parse_utc_timestamp, validate_envelope
+from app.services import otlp
 from app.services.otlp import JSON, PROTOBUF, RequestTooLarge, UndecodableRequest, decompress
 from tests.conftest import (
     client,
@@ -323,3 +334,129 @@ def test_multi_member_gzip_request_keeps_every_record(writer_token):
     response = client.post('/v1/logs', content=body, headers=headers)
     assert response.status_code == 200
     assert _inbox_count() == 2
+
+
+def test_gzip_member_count_is_limited(writer_token):
+    member = gzip.compress(b'')
+    assert decompress(member * 100, 'gzip', 1000) == b''
+    with pytest.raises(UndecodableRequest):
+        decompress(member * 101, 'gzip', 1000)
+    headers = {'Authorization': f'Bearer {writer_token}', 'Content-Type': PROTOBUF, 'Content-Encoding': 'gzip'}
+    response = client.post('/v1/logs', content=member * 101, headers=headers)
+    assert (response.status_code, response.json()['code']) == (400, 'undecodable')
+
+
+def test_log_record_count_is_limited(writer_token, monkeypatch):
+    monkeypatch.setattr(otlp, 'MAX_LOG_RECORDS', 3)
+    accepted = otlp_request([_fresh() for _ in range(3)])
+    assert post_logs(client, writer_token, accepted).status_code == 200
+    assert _inbox_count() == 3
+    rejected = otlp_request([_fresh() for _ in range(2)])
+    rejected.resource_logs.add().scope_logs.add().CopyFrom(rejected.resource_logs[0].scope_logs[0])
+    response = post_logs(client, writer_token, rejected)
+    assert (response.status_code, response.json()['code']) == (413, 'too_large')
+    assert _inbox_count() == 3
+
+
+@pytest.mark.parametrize('media_type', [PROTOBUF, JSON])
+@pytest.mark.parametrize('level', ['resource_logs', 'scope_logs'])
+def test_empty_log_containers_are_limited(writer_token, monkeypatch, media_type, level):
+    monkeypatch.setattr(otlp, 'MAX_LOG_RECORDS', 3)
+
+    def containers(count: int) -> ExportLogsServiceRequest:
+        request = ExportLogsServiceRequest()
+        for index in range(count):
+            if level == 'resource_logs' or index % 2 == 0:
+                resource_logs = request.resource_logs.add()
+            if level == 'scope_logs':
+                resource_logs.scope_logs.add()
+        return request
+
+    assert post_logs(client, writer_token, containers(3), media_type=media_type).status_code == 200
+    response = post_logs(client, writer_token, containers(4), media_type=media_type)
+    assert (response.status_code, response.json()['code']) == (413, 'too_large')
+
+
+def test_records_in_separate_resources_count_once(writer_token, monkeypatch):
+    monkeypatch.setattr(otlp, 'MAX_LOG_RECORDS', 3)
+    request = ExportLogsServiceRequest()
+    for _ in range(3):
+        request.resource_logs.extend(otlp_request([_fresh()]).resource_logs)
+    assert post_logs(client, writer_token, request).status_code == 200
+    assert _inbox_count() == 3
+
+
+def test_every_request_of_valid_events_within_the_size_limit_stays_below_the_record_limit():
+    smallest = load_fixture('answer_failed')
+    smallest.pop('trace_id', None)
+    smallest.update(event_name='weave.feedback.deleted', tenant_id='t', installation_id='i', collection_scope=[])
+    smallest['data'] = {'revision': 1}
+    validate_envelope(smallest)
+    request = ExportLogsServiceRequest()
+    records = request.resource_logs.add().scope_logs.add().log_records
+    for _ in range(1000):
+        _fill(records.add().body, smallest)
+    average = request.ByteSize() / 1000
+    assert settings.max_request_body_bytes / average < otlp.MAX_LOG_RECORDS
+
+
+def test_requests_are_decoded_outside_the_event_loop(writer_token, monkeypatch):
+    threads = []
+
+    def decode(*args):
+        threads.append(threading.current_thread().name)
+        return otlp.decode_records(*args)
+
+    monkeypatch.setattr(otlp_api, 'decode_records', decode)
+    assert post_logs(client, writer_token, otlp_request([_fresh()]), compress=True).status_code == 200
+    assert threads and 'worker thread' in threads[0].lower()
+
+
+def test_parallel_requests_are_decoded_with_limited_concurrency(writer_token, monkeypatch):
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def decode(*args):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.05)
+        with lock:
+            active -= 1
+        return otlp.decode_records(*args)
+
+    async def post_all() -> list[int]:
+        headers = {'Authorization': f'Bearer {writer_token}', 'Content-Type': PROTOBUF}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://testserver') as parallel:
+            responses = await asyncio.gather(*(parallel.post('/v1/logs', headers=headers) for _ in range(8)))
+        return [response.status_code for response in responses]
+
+    monkeypatch.setattr(otlp_api, 'decode_records', decode)
+    assert asyncio.run(post_all()) == [200] * 8
+    assert peak == otlp_api.MAX_PARALLEL_DECODES
+
+
+@pytest.mark.parametrize('suffix, status', [(b'', 413), (b'\xff', 400)])
+def test_refused_request_is_released_without_the_garbage_collector(writer_token, monkeypatch, suffix, status):
+    class TrackedRequest:
+        def __init__(self) -> None:
+            self.resource_logs = [None] * (otlp.MAX_LOG_RECORDS + 1)
+            created.append(weakref.ref(self))
+
+        def ParseFromString(self, body: bytes) -> None:
+            if body.endswith(b'\xff'):
+                raise DecodeError()
+
+    created = []
+    monkeypatch.setattr(otlp, 'ExportLogsServiceRequest', TrackedRequest)
+    headers = {'Authorization': f'Bearer {writer_token}', 'Content-Type': PROTOBUF}
+    gc.collect()
+    gc.disable()
+    try:
+        response = client.post('/v1/logs', content=b'x' + suffix, headers=headers)
+        assert response.status_code == status
+        assert [reference() for reference in created] == [None]
+    finally:
+        gc.enable()

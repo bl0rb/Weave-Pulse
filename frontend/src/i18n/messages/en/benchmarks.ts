@@ -30,6 +30,7 @@ export const benchmarks: Record<keyof typeof de, string> = {
   'run.id': 'Run ID',
   'run.baseline': 'Baseline run',
   'run.noBaseline': 'None',
+  'run.baselineDeleted': 'Deleted',
   'run.minCoverage': 'Minimum coverage',
   'run.progress': 'Progress',
   'run.progressValue': '{measured} of {cases} questions',
@@ -46,6 +47,8 @@ export const benchmarks: Record<keyof typeof de, string> = {
   'runError.target_invalid': 'The Weave target is misconfigured.',
   'runError.target_token_missing': 'The access token for the Weave target is missing on the server.',
   'runError.weave_auth_failed': 'Weave rejected the access token.',
+  'runError.weave_unavailable': 'Weave could not be reached, so the run was ended.',
+  'runError.nothing_measured': 'No question could be measured.',
   'runError.benchmark_unsupported':
     'Weave did not confirm the benchmark marker. Without it the questions would count as real usage.',
   'runError.internal_error': 'Internal error in the Pulse service.',
@@ -63,6 +66,7 @@ export const benchmarks: Record<keyof typeof de, string> = {
   'measurement.outcome': 'Answer outcome',
   'measurement.chat': 'Chat context',
   'measurement.search': 'Search',
+  'measurement.required_facts': 'Required facts',
 
   'metrics.title': 'Metrics',
   'metrics.pending': 'Metrics are available once the run has completed.',
@@ -155,13 +159,22 @@ export const benchmarks: Record<keyof typeof de, string> = {
 
   'set.showRuns': 'Show runs',
   'set.casesTitle': 'Questions',
-  'set.casesHint': 'Expected outcomes and sources are measured. Required facts are stored but not checked yet.',
+  'set.casesHint':
+    'Expected outcomes and sources are measured. Required facts are stored but not checked yet; comparisons count such questions as incomplete.',
   'set.queryId': 'ID',
   'set.question': 'Question',
   'set.expectedOutcome': 'Expected outcome',
   'set.expectedSources': 'Expected sources',
   'set.requiredFacts': 'Required facts',
   'set.labels': 'Labels',
+  'set.delete': 'Delete question set',
+  'set.deleteTitle': 'Delete question set {name} v{version}?',
+  'set.deleteText': 'This version will be permanently deleted, together with:',
+  'set.deleteCases': 'one question and its expectation|{count} questions and their expectations',
+  'set.deleteRuns': 'all runs of this version and their results',
+  'set.deleteBaselines':
+    'Runs of other versions keep their stored comparison, even if their baseline run is deleted.',
+  'set.deleteConfirm': 'Delete permanently',
 
   'upload.title': 'Upload question set',
   'upload.intro': 'A stored version cannot be changed. Increase the version number when questions change.',
@@ -238,4 +251,5 @@ export const benchmarks: Record<keyof typeof de, string> = {
   'excluded.not_in_candidate': 'Not part of this run',
   'excluded.not_measured': 'Not measured in this run',
   'excluded.measurement_error': 'Measurement failed in one of the runs',
+  'excluded.no_expectation': 'No expected outcome, expected sources or required facts',
 };

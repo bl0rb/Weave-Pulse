@@ -55,8 +55,10 @@ def issue_token(
         raise ValueError('at least one scope is required')
     if 'events:write' in scope_list and not installation_id:
         raise ValueError('events:write requires an installation')
+    if expires_days is not None and expires_days < 1:
+        raise ValueError('expires_days must be at least 1')
     raw_token = TOKEN_PREFIX + secrets.token_urlsafe(32)
-    expires_at = datetime.now(timezone.utc) + timedelta(days=expires_days) if expires_days else None
+    expires_at = datetime.now(timezone.utc) + timedelta(days=expires_days) if expires_days is not None else None
     token = ApiToken(
         token_sha256=hash_token(raw_token),
         label=label,
@@ -108,6 +110,7 @@ def current_principal(request: Request, db: Session = Depends(get_db)) -> Princi
     if scheme.lower() != 'bearer' or not raw_token.strip():
         raise _unauthorized()
     principal = resolve_principal(db, raw_token.strip())
+    db.rollback()
     if principal is None:
         raise _unauthorized()
     return principal

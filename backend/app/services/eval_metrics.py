@@ -37,18 +37,42 @@ def deduplicated_ids(hits: Sequence[dict]) -> tuple[list[str], bool]:
     return ids, comparable
 
 
-def rank_metrics(hits: Sequence[dict], expected_ids: Sequence[str], k_values: Sequence[int]) -> dict:
-    ids, comparable = deduplicated_ids(hits)
-    result: dict = {'comparable': comparable, 'ranked_ids': ids[: max(k_values)]}
+def rank_scores(
+    ids: Sequence[str],
+    expected_ids: Sequence[str],
+    k_values: Sequence[int],
+    *,
+    complete: bool,
+    mrr_depth: int | None,
+) -> dict[str, float]:
     expected = set(expected_ids)
     if not expected:
-        return result
-    for k in k_values:
-        result[recall_key(k)] = len(expected.intersection(ids[:k])) / len(expected)
-    result['hit@1'] = 1.0 if ids and ids[0] in expected else 0.0
-    first_relevant = next((index for index, key in enumerate(ids, start=1) if key in expected), None)
-    result['mrr'] = 1.0 / first_relevant if first_relevant else 0.0
-    return result
+        return {}
+    scores = {
+        recall_key(k): len(expected.intersection(ids[:k])) / len(expected)
+        for k in k_values
+        if complete or len(ids) >= k
+    }
+    if complete or ids:
+        scores['hit@1'] = 1.0 if ids and ids[0] in expected else 0.0
+    if complete or len(ids) >= max(k_values):
+        first_relevant = next((index for index, key in enumerate(ids[:mrr_depth], start=1) if key in expected), None)
+        scores['mrr'] = 1.0 / first_relevant if first_relevant else 0.0
+    return scores
+
+
+def rank_metrics(
+    hits: Sequence[dict], expected_ids: Sequence[str], k_values: Sequence[int], *, limit: int | None = None
+) -> dict:
+    ids, comparable = deduplicated_ids(hits)
+    complete = limit is None or len(hits) < limit
+    mrr_depth = None if complete else max(k_values)
+    return {
+        'comparable': comparable,
+        'complete': complete,
+        'ranked_ids': ids,
+        **rank_scores(ids, expected_ids, k_values, complete=complete, mrr_depth=mrr_depth),
+    }
 
 
 def mean_value(values: Sequence[float]) -> dict:
@@ -90,10 +114,9 @@ def summarize_results(results: Sequence, cases_by_id: dict, k_values: Sequence[i
             latencies['chat'].append(result.chat_latency_ms)
         for measurement in ('chat', 'search'):
             metrics = (result.metrics or {}).get(measurement)
-            if not metrics or not case.expected_lineage_ids:
+            if not metrics or not metrics.get('comparable') or not case.expected_lineage_ids:
                 continue
-            if metrics.get('comparable'):
-                comparable_counts[measurement] += 1
+            comparable_counts[measurement] += 1
             for key in keys:
                 if key in metrics:
                     measurements[measurement][key].append(metrics[key])

@@ -2,7 +2,7 @@ import type {
   AnalyticsQuery,
   AnalyticsSummary,
   AnswerDetail,
-  AnswerFilterQuery,
+  AnswerListQuery,
   AnswerSummary,
   CancelAccepted,
   CursorPage,
@@ -20,7 +20,7 @@ import type {
 } from './pulse-types';
 
 export interface PulseRequestInit {
-  method?: 'GET' | 'POST';
+  method?: 'GET' | 'POST' | 'DELETE';
   body?: unknown;
   signal?: AbortSignal;
 }
@@ -44,7 +44,7 @@ export function createPulseApi(request: PulseRequest) {
     me: (signal?: AbortSignal) => request<Me>('/me', { signal }),
     analyticsSummary: (query: AnalyticsQuery, signal?: AbortSignal) =>
       request<AnalyticsSummary>(withQuery('/analytics/summary', query), { signal }),
-    listAnswers: (query: AnswerFilterQuery & PageQuery, signal?: AbortSignal) =>
+    listAnswers: (query: AnswerListQuery, signal?: AbortSignal) =>
       request<CursorPage<AnswerSummary>>(withQuery('/answers', query), { signal }),
     getAnswer: (
       answerId: string,
@@ -56,6 +56,8 @@ export function createPulseApi(request: PulseRequest) {
     getGoldenSet: (name: string, version: number, signal?: AbortSignal) =>
       request<GoldenSet>(`/golden-sets/${segment(name)}/${version}`, { signal }),
     createGoldenSet: (body: GoldenSetInput) => request<GoldenSet>('/golden-sets', { method: 'POST', body }),
+    deleteGoldenSet: (name: string, version: number) =>
+      request<void>(`/golden-sets/${segment(name)}/${version}`, { method: 'DELETE' }),
     listRuns: (query: RunQuery = {}, signal?: AbortSignal) =>
       request<CursorPage<RunSummary>>(withQuery('/eval/runs', query), { signal }),
     getRun: (runId: string, signal?: AbortSignal) => request<RunDetail>(`/eval/runs/${segment(runId)}`, { signal }),

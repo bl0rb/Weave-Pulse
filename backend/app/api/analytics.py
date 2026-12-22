@@ -19,7 +19,9 @@ from app.services.access import (
     answer_filter_clauses,
     answer_filter_params,
     effective_installation,
+    erasure_requested,
     metadata_filter_clauses,
+    production_answers,
     utc_iso,
     validate_filters,
     visible_answer_clauses,
@@ -60,8 +62,7 @@ def _report_clauses(principal: Principal, installation_id: str, filters: AnswerF
         *answer_filter_clauses(filters),
         *metadata_filter_clauses(filters),
         Answer.installation_id == installation_id,
-        Answer.purpose == 'production',
-        Answer.is_benchmark.is_(False),
+        production_answers(),
     ]
 
 
@@ -123,6 +124,24 @@ def _population_disclosures(
     return disclosures
 
 
+def _has_too_many_group_values(
+    db: Session, principal: Principal, installation_id: str, metadata_key: str
+) -> bool:
+    answers = select(Answer.id).where(*_report_clauses(principal, installation_id, AnswerFilters()))
+    values = (
+        select(AnswerMetadata.value)
+        .where(
+            AnswerMetadata.key == metadata_key,
+            AnswerMetadata.value.is_not(None),
+            AnswerMetadata.answer_ref.in_(answers),
+        )
+        .distinct()
+        .limit(settings.max_group_values + 1)
+        .subquery()
+    )
+    return db.scalar(select(func.count()).select_from(values)) > settings.max_group_values
+
+
 def _conditions(
     filters: AnswerFilters, group_by: str | None = None, group_value: str | None = None
 ) -> tuple[Condition, ...]:
@@ -157,6 +176,7 @@ def _unassigned_feedback(
         FeedbackHistory.installation_id == installation_id,
         FeedbackHistory.state.in_(UNASSIGNED_FEEDBACK_STATES),
         FeedbackHistory.purpose == 'production',
+        ~erasure_requested(FeedbackHistory),
     )
     if filters.from_ is not None:
         query = query.where(FeedbackHistory.occurred_at >= filters.from_)
@@ -175,9 +195,11 @@ def analytics_summary(
     db: Session = Depends(get_db),
 ):
     try:
-        validate_filters(principal, filters)
+        filters = validate_filters(principal, filters)
         if group_by == 'metadata' and filters.metadata_key is None:
             raise FilterRejected(422, 'metadata_key_required', 'group_by=metadata requires metadata_key')
+        if group_by == 'collection' and filters.collection is not None:
+            raise FilterRejected(422, 'group_by_conflict', 'group_by=collection cannot be combined with collection')
         installation_id = effective_installation(principal, filters)
         if installation_id is None:
             raise FilterRejected(422, 'installation_required', 'installation_id is required for this credential')
@@ -187,6 +209,10 @@ def analytics_summary(
     as_of = datetime.now(timezone.utc)
     filters = _whole_days(filters)
     _start_snapshot(db)
+    if group_by == 'metadata' and _has_too_many_group_values(db, principal, installation_id, filters.metadata_key):
+        return error_response(
+            422, 'too_many_group_values', f'metadata_key has more than {settings.max_group_values} distinct values'
+        )
     clauses = _report_clauses(principal, installation_id, filters)
     min_group_size = settings.min_group_size
     disclosures = _population_disclosures(db, principal, installation_id, filters.metadata_key, min_group_size)

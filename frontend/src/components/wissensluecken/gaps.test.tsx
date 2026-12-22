@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AnalyticsSummary, AnswerSummary, Me, MetricBlock, RateCell } from '@/lib/pulse-types';
 import { SessionProvider } from '@/lib/session-context';
 import { jsonResponse, makeMe } from '@/test-stubs/fixtures';
-import { gapCell, gapGranularity, gapRows, loadGapAnswers, previousRange } from './gap-data';
+import { gapCell, gapGranularity, gapRows, previousRange } from './gap-data';
 import { GapsView } from './gaps-view';
 
 const navigation = vi.hoisted(() => ({ search: '', replace: vi.fn() }));
@@ -112,30 +112,6 @@ describe('gap data', () => {
     expect(gapGranularity({ from: '2026-11-25', to: '2026-12-22' })).toBe('week');
     expect(gapGranularity({ from: '2025-12-23', to: '2026-12-22' })).toBe('month');
   });
-
-  it('fills a page past benchmark answers without losing the cursor', async () => {
-    const list = vi
-      .fn()
-      .mockResolvedValueOnce({
-        items: [answer('a'), answer('b', { is_benchmark: true }), answer('c', { purpose: 'benchmark' })],
-        next_cursor: 'c1',
-      })
-      .mockResolvedValueOnce({ items: [answer('d')], next_cursor: null });
-    const page = await loadGapAnswers(list, { bot_id: 'x' }, 'negative', undefined);
-    expect(page.items.map((item) => item.answer_id)).toEqual(['a', 'd']);
-    expect(page.next_cursor).toBeNull();
-    expect(list.mock.calls.map(([query]) => query)).toEqual([
-      { bot_id: 'x', rating: 'negative', cursor: undefined, limit: 25 },
-      { bot_id: 'x', rating: 'negative', cursor: 'c1', limit: 24 },
-    ]);
-  });
-
-  it('stops after a bounded number of requests and keeps the position', async () => {
-    const list = vi.fn().mockResolvedValue({ items: [answer('b', { is_benchmark: true })], next_cursor: 'more' });
-    const page = await loadGapAnswers(list, {}, 'clarify', 'start');
-    expect(page).toEqual({ items: [], next_cursor: 'more' });
-    expect(list).toHaveBeenCalledTimes(10);
-  });
 });
 
 describe('GapsView', () => {
@@ -213,6 +189,25 @@ describe('GapsView', () => {
     expect(screen.getByRole('button', { name: 'Negativ bewertet' }).getAttribute('aria-pressed')).toBe('true');
     fireEvent.click(screen.getByRole('button', { name: 'Rückfrage gestellt' }));
     expect(navigation.replace).toHaveBeenCalledWith('/wissensluecken?collection=service&gap=clarify', { scroll: false });
+  });
+
+  it.each(['no_context', 'clarify', 'negative'])('asks once for production answers of the kind %s', async (kind) => {
+    navigation.search = `gap=${kind}`;
+    vi.stubGlobal('fetch', async (input: string) => {
+      const url = new URL(input, 'http://localhost');
+      requests.push(url);
+      if (!url.pathname.endsWith('/answers')) return jsonResponse(summary([], []));
+      return jsonResponse(
+        url.searchParams.get('scope') === 'production'
+          ? { items: [answer('a-1')], next_cursor: null }
+          : { items: [answer('b-1', { is_benchmark: true, purpose: 'benchmark' })], next_cursor: 'more' },
+      );
+    });
+    show();
+    const detail = await screen.findByRole('link', { name: /^Antwort vom/ });
+    expect(detail.getAttribute('href')).toContain('/antworten/a-1');
+    expect(requested('/answers').map((url) => url.searchParams.get('limit'))).toEqual(['25']);
+    expect(screen.queryByText('Keine offenen Fälle')).toBeNull();
   });
 
   it('leaves periods after the data status open and marks the current one as incomplete', async () => {

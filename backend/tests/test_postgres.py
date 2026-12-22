@@ -1,3 +1,5 @@
+import asyncio
+import dataclasses
 import threading
 import uuid
 from pathlib import Path
@@ -168,15 +170,14 @@ def test_skip_locked_claims_other_jobs(pg_sessions):
             assert process_next_job(db) is True
             assert process_next_job(db) is False
         with pg_sessions() as db:
-            statuses = dict(db.execute(select(ProcessingJob.id, ProcessingJob.status)).all())
-        assert statuses[held.id] == 'pending'
-        assert sorted(statuses.values()) == ['done', 'pending']
+            assert db.execute(select(ProcessingJob.id, ProcessingJob.status)).all() == [(held.id, 'pending')]
     finally:
         holder.rollback()
         holder.close()
     with pg_sessions() as db:
         assert process_next_job(db) is True
-        assert db.scalar(select(func.count()).select_from(ProcessingJob).where(ProcessingJob.status == 'done')) == 2
+        assert db.scalar(select(func.count()).select_from(ProcessingJob)) == 0
+        assert set(db.scalars(select(EventInbox.status))) == {'processed'}
 
 
 def test_parallel_workers_attach_feedback(pg_sessions):
@@ -261,7 +262,7 @@ def test_values_at_storage_limits_are_projected(pg_client, pg_sessions):
     assert post_event(pg_client, token, too_large).status_code == 422
     drain_jobs(pg_sessions)
     with pg_sessions() as db:
-        assert {row.status for row in db.scalars(select(ProcessingJob))} == {'done'}
+        assert db.scalar(select(func.count()).select_from(ProcessingJob)) == 0
         answer = db.scalar(select(Answer))
         assert (answer.duration_ms, answer.feedback_revision) == (2**63 - 1, 2**31 - 1)
 
@@ -287,3 +288,71 @@ def test_differencing_check_runs_on_postgres(pg_client, pg_sessions):
         report = response.json()
         assert report['requests'] == 10 and report['clarify_rate'] == {'value': 0.0, 'n': 10}
         assert report['latency_ms'] == {'median': None, 'p95': None, 'n': None, 'suppressed': True}
+
+
+def test_value_refused_by_the_database_is_a_rejection(pg_sessions):
+    event = validate_envelope(load_fixture('answer_completed'))
+    refused = dataclasses.replace(event, envelope={**event.envelope, 'extra': 'a\x00b'})
+    with pg_sessions() as db:
+        with pytest.raises(EventRejected) as rejection:
+            ingest_event(db, refused, transport='http')
+        assert (rejection.value.status_code, rejection.value.code) == (422, 'schema_invalid')
+        assert ingest_event(db, event, transport='http').status == 'accepted'
+
+
+def test_unstorable_record_does_not_abort_the_batch(pg_client, pg_sessions):
+    envelopes = []
+    for index in range(5):
+        envelope = load_fixture('answer_completed')
+        envelope.update(event_id=new_uuid(), answer_id=new_uuid())
+        if index == 2:
+            envelope['data']['bot_id'] = 'a\x00b'
+        envelopes.append(envelope)
+    response = post_logs(pg_client, _token(pg_sessions), otlp_request(envelopes))
+    assert response.status_code == 200
+    partial = parse_logs_response(response).partial_success
+    assert partial.rejected_log_records == 1
+    assert 'record 2: schema_invalid' in partial.error_message
+    with pg_sessions() as db:
+        assert db.scalar(select(func.count()).select_from(EventInbox)) == 4
+
+
+@pytest.mark.parametrize('path', ['/v1/events', '/v1/logs'])
+def test_no_connection_is_held_while_the_body_arrives(pg_sessions, path):
+    token = _token(pg_sessions)
+    engine = pg_sessions.kw['bind']
+    checked_out = []
+
+    def override():
+        db = pg_sessions()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    async def exchange():
+        messages = [{'type': 'http.request', 'body': b'{', 'more_body': True}, {'type': 'http.request', 'body': b''}]
+        sent = []
+
+        async def receive():
+            checked_out.append(engine.pool.checkedout())
+            return messages.pop(0)
+
+        async def send(message):
+            sent.append(message)
+
+        headers = {'authorization': f'Bearer {token}', 'content-type': 'application/json', 'idempotency-key': 'x'}
+        await app({
+            'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'POST', 'scheme': 'http',
+            'path': path, 'raw_path': path.encode(), 'query_string': b'', 'root_path': '',
+            'headers': [(name.encode(), value.encode()) for name, value in headers.items()],
+            'client': ('testclient', 1), 'server': ('testserver', 80),
+        }, receive, send)
+        return sent[0]['status']
+
+    app.dependency_overrides[get_db] = override
+    try:
+        assert [asyncio.run(exchange()) for _ in range(2)] == [400, 400]
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+    assert checked_out == [0, 0, 0, 0]

@@ -1,0 +1,50 @@
+{{- include "weave-pulse.requireDistinctIngressHosts" (dict "ctx" $ "keys" (list "frontend" "api")) }}
+{{- $defaultPaths := dict
+      "frontend" (list (dict "path" "/" "pathType" "Prefix"))
+      "api" (list (dict "path" "/v1" "pathType" "Prefix") (dict "path" "/health" "pathType" "Exact")) }}
+{{- range $key := list "frontend" "api" }}
+{{- $ing := get $.Values.ingress $key }}
+{{- include "weave-pulse.requireIngressHosts" (dict "ctx" $ "name" $key) }}
+{{- if $ing.enabled }}
+{{- include "weave-pulse.validate" $ }}
+{{- $workload := get $.Values $key }}
+{{- if not $workload.enabled }}
+{{- fail (printf "ingress.%s.enabled=true, aber %s.enabled=false." $key $key) }}
+{{- end }}
+{{- $name := include "weave-pulse.componentName" (dict "ctx" $ "component" $key) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "weave-pulse.labels" (dict "ctx" $ "component" $key) | nindent 4 }}
+  {{- with include "weave-pulse.annotations" (dict "ctx" $ "extra" $ing.annotations) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $ing.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  rules:
+    {{- range $h := $ing.hosts }}
+    - host: {{ required (printf "ingress.%s.hosts: jeder Eintrag braucht ein 'host'." $key) $h.host | quote }}
+      http:
+        paths:
+          {{- range $p := $h.paths | default (get $defaultPaths $key) }}
+          - path: {{ $p.path | default "/" | quote }}
+            pathType: {{ $p.pathType | default "Prefix" }}
+            backend:
+              service:
+                name: {{ $name }}
+                port:
+                  number: {{ $workload.service.port }}
+          {{- end }}
+    {{- end }}
+  {{- with $ing.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,4 @@
+{{- if eq .Values.postgresql.mode "external" }}
+{{- include "weave-pulse.validate" . }}
+{{- $_ := include "weave-pulse.postgresHost" . }}
+{{- end }}

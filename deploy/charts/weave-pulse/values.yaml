@@ -1,0 +1,357 @@
+nameOverride: ""
+fullnameOverride: ""
+
+global:
+  imageRegistry: ""
+  imagePullPolicy: IfNotPresent
+  imagePullSecrets: []
+  commonLabels: {}
+  commonAnnotations: {}
+  podAnnotations: {}
+  podLabels: {}
+  requireResources: false
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+networkPolicy:
+  enabled: true
+
+config:
+  pulse:
+    PULSE_CONTENT_RETENTION_DAYS: "30"
+    PULSE_PENDING_FEEDBACK_TTL_HOURS: "168"
+    PULSE_MIN_GROUP_SIZE: "5"
+    PULSE_MAX_GROUP_VALUES: "40"
+    PULSE_REQUEST_BODY_TIMEOUT_SECONDS: "30"
+    PULSE_API_DOCS_ENABLED: "false"
+  frontend:
+    PULSE_UI_BASE_URL: ""
+
+weaveTargets: {}
+
+secrets:
+  existingSecret: ""
+  create: false
+  values: {}
+
+internalUrls:
+  api: ""
+
+api:
+  enabled: true
+  image:
+    repository: ghcr.io/bl0rb/weave-pulse
+    tag: ""
+    pullPolicy: ""
+  replicas: 1
+  terminationGracePeriodSeconds: 60
+  preStopSleepSeconds: 10
+  service:
+    type: ClusterIP
+    port: 8000
+  runAlembicOnStartup: true
+  dbPool:
+    size: 5
+    maxOverflow: 10
+  resources:
+    requests:
+      cpu: 200m
+      memory: 384Mi
+    limits:
+      memory: 1Gi
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+  probes:
+    liveness:
+      enabled: true
+      path: /health
+      initialDelaySeconds: 20
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 6
+    readiness:
+      enabled: true
+      path: /health
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+worker:
+  enabled: true
+  image:
+    repository: ghcr.io/bl0rb/weave-pulse
+    tag: ""
+    pullPolicy: ""
+  replicas: 1
+  terminationGracePeriodSeconds: 300
+  strategyType: Recreate
+  dbPool:
+    size: 2
+    maxOverflow: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+
+frontend:
+  enabled: true
+  image:
+    repository: ghcr.io/bl0rb/weave-pulse-frontend
+    tag: ""
+    pullPolicy: ""
+  replicas: 1
+  terminationGracePeriodSeconds: 60
+  preStopSleepSeconds: 10
+  service:
+    type: ClusterIP
+    port: 3000
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+  probes:
+    liveness:
+      enabled: true
+      path: /login
+      initialDelaySeconds: 20
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 6
+    readiness:
+      enabled: true
+      path: /login
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+postgresql:
+  mode: bundled
+  database: pulse
+  user: pulse
+  maxConnections: 100
+  reservedConnections: 15
+  external:
+    host: ""
+    port: 5432
+    sslMode: verify-full
+    caSecret:
+      name: ""
+      key: ca.crt
+  cnpg:
+    imageName: ghcr.io/cloudnative-pg/postgresql:16
+    instances: 3
+    affinity: {}
+    topologySpreadConstraints: []
+    annotations: {}
+    serviceAccountTemplate:
+      annotations: {}
+    synchronous: {}
+    enablePDB: true
+    primaryUpdateStrategy: unsupervised
+    primaryUpdateMethod: ""
+    pg_hba: []
+    bootstrap:
+      initdb:
+        secret:
+          name: ""
+        encoding: UTF8
+        localeCollate: ""
+        localeCType: ""
+    storage:
+      size: 20Gi
+      storageClassName: ""
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+    monitoring:
+      enablePodMonitor: false
+    barmanCloudPlugin:
+      enabled: false
+      archiving: true
+      objectStoreName: ""
+      serverName: ""
+      retentionPolicy: 14d
+      destinationPath: ""
+      endpointURL: ""
+      inheritFromIAMRole: true
+      s3CredentialsSecret:
+        name: ""
+        accessKeyIdKey: ACCESS_KEY_ID
+        secretAccessKeyKey: ACCESS_SECRET_KEY
+      encryption: ""
+      kmsKeyId: ""
+      wal:
+        compression: snappy
+      data:
+        compression: snappy
+      sidecarResources: {}
+      objectStoreAnnotations: {}
+      scheduledBackup:
+        enabled: true
+        schedule: "0 0 2 * * *"
+        suspend: false
+        immediate: true
+        target: prefer-standby
+        backupOwnerReference: self
+        annotations: {}
+  bundled:
+    image:
+      repository: postgres
+      tag: "16"
+      pullPolicy: ""
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+    podAnnotations: {}
+    podLabels: {}
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 999
+      runAsGroup: 999
+      fsGroup: 999
+      fsGroupChangePolicy: OnRootMismatch
+      seccompProfile:
+        type: RuntimeDefault
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+    persistence:
+      enabled: true
+      accessModes:
+        - ReadWriteOnce
+      size: 10Gi
+      storageClassName: ""
+      existingClaim: ""
+
+podDisruptionBudgets:
+  enabled: true
+
+autoscaling:
+  api:
+    enabled: false
+    minReplicas: 1
+    maxReplicas: 3
+    targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
+    annotations: {}
+  worker:
+    enabled: false
+    minReplicas: 1
+    maxReplicas: 2
+    targetCPUUtilizationPercentage: 75
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 600
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
+    annotations: {}
+  frontend:
+    enabled: false
+    minReplicas: 1
+    maxReplicas: 3
+    targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
+    annotations: {}
+
+ingress:
+  frontend:
+    enabled: false
+    className: ""
+    annotations:
+      nginx.ingress.kubernetes.io/proxy-body-size: 8m
+    hosts: []
+    tls: []
+  api:
+    enabled: false
+    className: ""
+    annotations:
+      nginx.ingress.kubernetes.io/proxy-body-size: 8m
+    hosts: []
+    tls: []

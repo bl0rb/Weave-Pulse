@@ -1,0 +1,13 @@
+apiVersion: v2
+name: weave-pulse
+description: Helm chart for Weave Pulse (API, worker, web UI)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - rag
+  - quality
+  - evaluation
+  - opentelemetry
+maintainers:
+  - name: weave

@@ -2,6 +2,7 @@ import gzip
 import json
 import os
 import secrets
+import shutil
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,11 @@ CONTRACTS_DIR = REPO_ROOT / 'contracts' / 'events'
 FIXTURES_DIR = CONTRACTS_DIR / 'fixtures' / 'quality'
 TENANT = 'demo'
 INSTALLATION = 'weave-eu-01'
+
+
+def pytest_configure():
+    if os.environ.get('CI') and shutil.which('helm') is None:
+        raise pytest.UsageError('helm is required in CI, otherwise the chart tests are skipped')
 
 
 def pytest_sessionfinish(session, exitstatus):

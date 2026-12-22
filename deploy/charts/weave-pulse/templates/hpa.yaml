@@ -1,0 +1,47 @@
+{{- range $key := list "api" "worker" "frontend" }}
+{{- $auto := get $.Values.autoscaling $key }}
+{{- $c := get $.Values $key }}
+{{- if $auto.enabled }}
+{{- include "weave-pulse.validate" $ }}
+{{- if not $c.enabled }}
+{{- fail (printf "autoscaling.%s.enabled=true, aber %s.enabled=false." $key $key) }}
+{{- end }}
+{{- if gt (int $auto.minReplicas) (int $auto.maxReplicas) }}
+{{- fail (printf "autoscaling.%s: minReplicas ist groesser als maxReplicas." $key) }}
+{{- end }}
+{{- if not (dig "requests" "cpu" "" ($c.resources | default dict)) }}
+{{- fail (printf "autoscaling.%s.enabled=true braucht %s.resources.requests.cpu." $key $key) }}
+{{- end }}
+{{- $name := include "weave-pulse.componentName" (dict "ctx" $ "component" $key) }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "weave-pulse.labels" (dict "ctx" $ "component" $key) | nindent 4 }}
+  {{- $ann := include "weave-pulse.annotations" (dict "ctx" $ "extra" $auto.annotations) }}
+  {{- with $ann }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $name }}
+  minReplicas: {{ $auto.minReplicas }}
+  maxReplicas: {{ $auto.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $auto.targetCPUUtilizationPercentage }}
+  {{- with $auto.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}

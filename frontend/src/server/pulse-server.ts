@@ -6,6 +6,12 @@ import { apiBaseUrl } from './config';
 
 export const UPSTREAM_TIMEOUT_MS = 30_000;
 
+function failureCause(error: unknown): string {
+  if (!(error instanceof Error)) return 'unknown error';
+  const code = (error.cause as { code?: unknown } | undefined)?.code;
+  return code ? `${error.name} ${code}` : error.name;
+}
+
 export async function fetchPulse(
   token: string | null,
   path: string,
@@ -14,10 +20,11 @@ export async function fetchPulse(
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
+  const method = init.method ?? 'GET';
   const timeout = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
   try {
     return await fetch(`${apiBaseUrl()}${path}`, {
-      method: init.method ?? 'GET',
+      method,
       headers,
       body: init.body,
       cache: 'no-store',
@@ -26,6 +33,7 @@ export async function fetchPulse(
     });
   } catch (error) {
     if (init.signal?.aborted) throw error;
+    console.error(`Pulse API unreachable: ${method} ${path.split('?', 1)[0]}: ${failureCause(error)}`);
     throw new PulseApiError(502, 'api_unreachable');
   }
 }

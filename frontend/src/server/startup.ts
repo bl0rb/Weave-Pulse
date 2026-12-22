@@ -1,8 +1,8 @@
 import 'server-only';
-import { sessionSecretProblem } from './config';
+import { publicUrlProblem, sessionSecretProblem } from './config';
 
 export function exitOnInvalidConfiguration(): void {
-  const problem = sessionSecretProblem();
+  const problem = sessionSecretProblem() ?? publicUrlProblem();
   if (!problem) return;
   console.error(`Refusing to start: ${problem}`);
   process.exit(1);

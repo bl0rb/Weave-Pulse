@@ -7,7 +7,7 @@ import { useResource } from '@/lib/use-resource';
 import { sortGroups } from './metrics';
 
 export function useBotOptions({ installation_id, from, to }: AnswerFilterQuery): string[] | undefined {
-  const allowed = useSession().can('analytics:read');
+  const allowed = useSession().can('analytics:read') && installation_id !== undefined;
   const request: AnalyticsQuery = { installation_id, from, to, group_by: 'bot' };
   const { data, error } = useResource(allowed ? JSON.stringify(request) : null, (signal) =>
     pulse.analyticsSummary(request, signal),

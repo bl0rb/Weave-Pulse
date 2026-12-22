@@ -5,7 +5,7 @@ import { useBotOptions } from '@/components/overview/use-bot-options';
 import { Button } from '@/components/ui/button';
 import { FilterBar } from '@/components/ui/filter-bar';
 import { Page, Panel } from '@/components/ui/page';
-import { Notice } from '@/components/ui/states';
+import { EmptyState, Notice } from '@/components/ui/states';
 import { useI18n } from '@/i18n/provider';
 import { previousDays, writeFilters } from '@/lib/filters';
 import { pulse } from '@/lib/pulse-browser';
@@ -42,17 +42,18 @@ export function GapsView() {
   const { collection } = filters;
   const granularity = gapGranularity(filters);
   const analytics = can('analytics:read');
+  const summaries = analytics && filters.installationId !== null;
 
   const allCollections = { ...query, collection: undefined, group_by: 'collection' as const };
   const before = previousDays(filters);
-  const groups = useResource(analytics ? JSON.stringify([allCollections, before]) : null, async (signal) => {
+  const groups = useResource(summaries ? JSON.stringify([allCollections, before]) : null, async (signal) => {
     const [current, previous] = await Promise.all([
       pulse.analyticsSummary(allCollections, signal),
       pulse.analyticsSummary({ ...allCollections, ...previousRange(filters) }, signal),
     ]);
     return gapRows(current, previous);
   });
-  const trend = useResource(analytics ? JSON.stringify([query, granularity]) : null, (signal) =>
+  const trend = useResource(summaries ? JSON.stringify([query, granularity]) : null, (signal) =>
     pulse.analyticsSummary({ ...query, granularity }, signal),
   );
   const listQuery: AnswerListQuery = {
@@ -78,7 +79,7 @@ export function GapsView() {
   return (
     <Page title={t('gaps.title')} description={t('gaps.description')}>
       <FilterBar filters={filters} onChange={setFilters} onReset={resetFilters} botOptions={botOptions} />
-      {analytics ? (
+      {summaries ? (
         <>
           <Panel
             title={t('gaps.groups.title')}
@@ -117,6 +118,10 @@ export function GapsView() {
             />
           </Panel>
         </>
+      ) : analytics ? (
+        <Panel>
+          <EmptyState title={t('overview.noAnswers')}>{t('overview.noAnswers.text')}</EmptyState>
+        </Panel>
       ) : (
         <Notice>{t('gaps.groups.noAnalytics')}</Notice>
       )}

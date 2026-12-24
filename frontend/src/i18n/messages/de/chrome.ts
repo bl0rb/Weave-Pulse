@@ -1,0 +1,31 @@
+export const chrome = {
+  subtitle: 'Pulse · Antwortqualität',
+  mainNav: 'Hauptnavigation',
+  menuOpen: 'Menü öffnen',
+  colorScheme: 'Farbschema',
+  'theme.light': 'Helles Farbschema',
+  'theme.dark': 'Dunkles Farbschema',
+  logout: 'Abmelden',
+  logoutFailed: 'Abmelden fehlgeschlagen. Bitte erneut versuchen.',
+  allInstallations: 'Alle Installationen',
+
+  'nav.overview': 'Übersicht',
+  'nav.answers': 'Antworten',
+  'nav.benchmarks': 'Benchmarks',
+  'nav.gaps': 'Wissenslücken',
+
+  'login.title': 'Anmelden',
+  'login.subtitle': 'Mit einem Pulse-API-Token anmelden.',
+  'login.tokenLabel': 'API-Token',
+  'login.submit': 'Anmelden',
+  'login.pending': 'Wird geprüft …',
+  'login.expired': 'Die Anmeldung ist abgelaufen. Bitte neu anmelden.',
+
+  'gate.title': 'Kein Zugriff',
+  'gate.text': 'Für diese Ansicht braucht das Token eine dieser Berechtigungen: {scopes}.',
+  'unavailable.title': 'Pulse-Dienst nicht erreichbar',
+  'unavailable.text': 'Die Anmeldung konnte nicht geprüft werden. Bitte in einem Moment erneut versuchen.',
+  'notFound.title': 'Seite nicht gefunden',
+  'notFound.text': 'Diese Seite gibt es nicht oder nicht mehr.',
+  'notFound.action': 'Zur Startseite',
+} as const;

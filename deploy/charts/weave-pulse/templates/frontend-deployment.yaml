@@ -1,0 +1,100 @@
+{{- if .Values.frontend.enabled }}
+{{- include "weave-pulse.validate" . }}
+{{- $c := .Values.frontend }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "weave-pulse.componentName" (dict "ctx" $ "component" "frontend") }}
+  labels:
+    {{- include "weave-pulse.labels" (dict "ctx" $ "component" "frontend") | nindent 4 }}
+  {{- with include "weave-pulse.annotations" (dict "ctx" $) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if not .Values.autoscaling.frontend.enabled }}
+  replicas: {{ $c.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "weave-pulse.selectorLabels" (dict "ctx" $ "component" "frontend") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "weave-pulse.podLabels" (dict "ctx" $ "component" "frontend" "extra" $c.podLabels) | nindent 8 }}
+      {{- with include "weave-pulse.servicePodAnnotations" (dict "ctx" $ "extra" $c.podAnnotations) }}
+      annotations:
+        {{- . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "weave-pulse.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $c.terminationGracePeriodSeconds }}
+      {{- with include "weave-pulse.imagePullSecrets" . }}
+      imagePullSecrets:
+        {{- . | nindent 8 }}
+      {{- end }}
+      {{- with $c.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $c.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $c.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $c.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: frontend
+          image: {{ include "weave-pulse.image" (dict "ctx" $ "image" $c.image) | quote }}
+          imagePullPolicy: {{ include "weave-pulse.imagePullPolicy" (dict "ctx" $ "image" $c.image) }}
+          {{- with $c.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with include "weave-pulse.preStopSleep" $c }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          env:
+            {{- include "weave-pulse.secretRef" (dict "name" "PULSE_UI_SESSION_SECRET" "secret" (include "weave-pulse.secretName" .)) | nindent 12 }}
+            {{- include "weave-pulse.env" (dict "ctx" $ "service" "frontend" "overrides" (dict
+                  "PULSE_API_BASE_URL" (include "weave-pulse.apiUrl" .))) | nindent 12 }}
+          {{- with $c.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $c.probes.liveness }}
+          {{- if .enabled }}
+          livenessProbe:
+            httpGet:
+              path: {{ .path }}
+              port: http
+            initialDelaySeconds: {{ .initialDelaySeconds }}
+            periodSeconds: {{ .periodSeconds }}
+            timeoutSeconds: {{ .timeoutSeconds }}
+            failureThreshold: {{ .failureThreshold }}
+          {{- end }}
+          {{- end }}
+          {{- with $c.probes.readiness }}
+          {{- if .enabled }}
+          readinessProbe:
+            httpGet:
+              path: {{ .path }}
+              port: http
+            initialDelaySeconds: {{ .initialDelaySeconds }}
+            periodSeconds: {{ .periodSeconds }}
+            timeoutSeconds: {{ .timeoutSeconds }}
+            failureThreshold: {{ .failureThreshold }}
+          {{- end }}
+          {{- end }}
+{{- end }}

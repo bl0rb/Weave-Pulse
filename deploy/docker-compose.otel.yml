@@ -1,0 +1,22 @@
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      PULSE_LOGS_ENDPOINT: ${PULSE_LOGS_ENDPOINT:-http://pulse-api:8000/v1/logs}
+      PULSE_OTLP_TOKEN: ${PULSE_OTLP_TOKEN:?PULSE_OTLP_TOKEN is required}
+      OPERATOR_TRACES_ENDPOINT: ${OPERATOR_TRACES_ENDPOINT:-http://traces-backend.invalid:4318}
+      OPERATOR_METRICS_ENDPOINT: ${OPERATOR_METRICS_ENDPOINT:-http://metrics-backend.invalid:4318}
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "${OTEL_BIND:-127.0.0.1}:4317:4317"
+      - "${OTEL_BIND:-127.0.0.1}:4318:4318"
+    depends_on:
+      pulse-api:
+        condition: service_healthy
+    restart: unless-stopped

@@ -1,0 +1,97 @@
+{{- if eq .Values.postgresql.mode "cnpg" }}
+{{- $cnpg := .Values.postgresql.cnpg }}
+{{- $p := $cnpg.barmanCloudPlugin }}
+{{- if $p.enabled }}
+{{- include "weave-pulse.validate" . }}
+{{- include "weave-pulse.requireCnpg" . }}
+{{- $clusterName := include "weave-pulse.cnpgClusterName" . }}
+{{- $kmsArg := "" }}
+{{- with $p.kmsKeyId }}
+{{- $kmsArg = printf "--sse-kms-key-id=%s" . }}
+{{- end }}
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: {{ include "weave-pulse.cnpgObjectStoreName" . }}
+  labels:
+    {{- include "weave-pulse.labels" (dict "ctx" $ "component" "postgres") | nindent 4 }}
+  {{- $ann := include "weave-pulse.annotations" (dict "ctx" $ "extra" (merge (deepCopy (default dict $p.objectStoreAnnotations)) (dict "helm.sh/resource-policy" "keep"))) }}
+  {{- with $ann }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $p.retentionPolicy }}
+  retentionPolicy: {{ . | quote }}
+  {{- end }}
+  configuration:
+    destinationPath: {{ $p.destinationPath | quote }}
+    {{- with $p.endpointURL }}
+    endpointURL: {{ . | quote }}
+    {{- end }}
+    {{- if $p.inheritFromIAMRole }}
+    s3Credentials:
+      inheritFromIAMRole: true
+    {{- else }}
+    s3Credentials:
+      accessKeyId:
+        name: {{ $p.s3CredentialsSecret.name | quote }}
+        key: {{ $p.s3CredentialsSecret.accessKeyIdKey | quote }}
+      secretAccessKey:
+        name: {{ $p.s3CredentialsSecret.name | quote }}
+        key: {{ $p.s3CredentialsSecret.secretAccessKeyKey | quote }}
+    {{- end }}
+    wal:
+      {{- with $p.wal.compression }}
+      compression: {{ . }}
+      {{- end }}
+      {{- with $p.encryption }}
+      encryption: {{ . | quote }}
+      {{- end }}
+      {{- with $kmsArg }}
+      archiveAdditionalCommandArgs:
+        - {{ . | quote }}
+      {{- end }}
+    data:
+      {{- with $p.data.compression }}
+      compression: {{ . }}
+      {{- end }}
+      {{- with $p.encryption }}
+      encryption: {{ . | quote }}
+      {{- end }}
+      {{- with $kmsArg }}
+      additionalCommandArgs:
+        - {{ . | quote }}
+      {{- end }}
+  {{- with $p.sidecarResources }}
+  instanceSidecarConfiguration:
+    resources:
+      {{- toYaml . | nindent 6 }}
+  {{- end }}
+{{- if and $p.archiving $p.scheduledBackup.enabled }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ $clusterName }}
+  labels:
+    {{- include "weave-pulse.labels" (dict "ctx" $ "component" "postgres") | nindent 4 }}
+  {{- $sbAnn := include "weave-pulse.annotations" (dict "ctx" $ "extra" $p.scheduledBackup.annotations) }}
+  {{- with $sbAnn }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  schedule: {{ $p.scheduledBackup.schedule | quote }}
+  suspend: {{ $p.scheduledBackup.suspend }}
+  immediate: {{ $p.scheduledBackup.immediate }}
+  backupOwnerReference: {{ $p.scheduledBackup.backupOwnerReference }}
+  target: {{ $p.scheduledBackup.target }}
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io
+  cluster:
+    name: {{ $clusterName }}
+{{- end }}
+{{- end }}
+{{- end }}

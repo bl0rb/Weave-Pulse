@@ -1,0 +1,53 @@
+{{- $ns := .Release.Namespace }}
+{{- $api := include "weave-pulse.componentName" (dict "ctx" . "component" "api") }}
+{{- $frontend := include "weave-pulse.componentName" (dict "ctx" . "component" "frontend") -}}
+Weave Pulse {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns }}.
+
+1. Pods
+
+     kubectl -n {{ $ns }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+2. Geheimnisse
+{{ if .Values.secrets.existingSecret }}
+   Das Secret "{{ .Values.secrets.existingSecret }}" muss im Namespace {{ $ns }}
+   existieren und diese Schluessel tragen:
+
+     {{ include "weave-pulse.requiredSecretNames" . | fromYamlArray | join ", " }}
+{{- if ne .Values.postgresql.mode "cnpg" }}
+
+   PULSE_POSTGRES_PASSWORD ist Teil einer URL: nur A-Z, a-z, 0-9 und . _ ~ -
+{{- end }}
+{{- else }}
+   Das Secret {{ include "weave-pulse.secretName" . }} stammt aus secrets.values. Diese Werte stehen im
+   Klartext in der Helm-Release-Historie. Fuer den Produktivbetrieb:
+
+     --set secrets.create=false --set secrets.existingSecret=<name>
+{{- end }}
+{{- if .Values.api.enabled }}
+
+3. Zugangstoken anlegen
+
+     kubectl -n {{ $ns }} exec deploy/{{ $api }} -- python -m app.cli create-token --help
+
+   Weave sendet seine Ereignisse an
+   http://{{ $api }}.{{ $ns }}.svc:{{ .Values.api.service.port }}
+{{- end }}
+
+4. Oberflaeche
+{{ if .Values.ingress.frontend.enabled }}
+{{- range .Values.ingress.frontend.hosts }}
+     {{ .host }}
+{{- end }}
+
+   Die Anmeldung funktioniert ausserhalb von localhost nur ueber HTTPS.
+{{- else if .Values.frontend.enabled }}
+     kubectl -n {{ $ns }} port-forward svc/{{ $frontend }} 3090:{{ .Values.frontend.service.port }}
+
+   Danach http://localhost:3090 oeffnen.
+{{- end }}
+{{- if eq .Values.postgresql.mode "cnpg" }}
+
+5. Datenbank
+
+   postgresql.mode=cnpg setzt den CloudNativePG-Operator im Cluster voraus.
+{{- end }}

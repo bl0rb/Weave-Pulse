@@ -1,0 +1,112 @@
+{{- if eq .Values.postgresql.mode "cnpg" }}
+{{- include "weave-pulse.validate" . }}
+{{- include "weave-pulse.requireCnpg" . }}
+{{- $cnpg := .Values.postgresql.cnpg }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ include "weave-pulse.cnpgClusterName" . }}
+  labels:
+    {{- include "weave-pulse.labels" (dict "ctx" $ "component" "postgres") | nindent 4 }}
+  {{- $ann := include "weave-pulse.annotations" (dict "ctx" $ "extra" (merge (deepCopy (default dict $cnpg.annotations)) (dict "helm.sh/resource-policy" "keep"))) }}
+  {{- with $ann }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $cnpg.serviceAccountTemplate.annotations }}
+  serviceAccountTemplate:
+    metadata:
+      annotations:
+        {{- toYaml . | nindent 8 }}
+  {{- end }}
+  imageName: {{ $cnpg.imageName | quote }}
+  instances: {{ $cnpg.instances }}
+  enablePDB: {{ $cnpg.enablePDB }}
+  primaryUpdateStrategy: {{ $cnpg.primaryUpdateStrategy }}
+  {{- with $cnpg.primaryUpdateMethod }}
+  primaryUpdateMethod: {{ . }}
+  {{- end }}
+  {{- with $cnpg.affinity }}
+  affinity:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $cnpg.topologySpreadConstraints }}
+  topologySpreadConstraints:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  postgresql:
+    parameters:
+      max_connections: {{ .Values.postgresql.maxConnections | quote }}
+    {{- with $cnpg.pg_hba }}
+    pg_hba:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with $cnpg.synchronous }}
+    synchronous:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+  bootstrap:
+    {{- if include "weave-pulse.cnpgRecoveryEnabled" . }}
+    recovery:
+      source: origin
+      database: {{ .Values.postgresql.database | quote }}
+      owner: {{ .Values.postgresql.user | quote }}
+      {{- if $cnpg.bootstrap.initdb.secret.name }}
+      secret:
+        name: {{ $cnpg.bootstrap.initdb.secret.name | quote }}
+      {{- end }}
+      {{- with $cnpg.bootstrap.recovery.targetTime }}
+      recoveryTarget:
+        targetTime: {{ . | quote }}
+      {{- end }}
+    {{- else }}
+    initdb:
+      database: {{ .Values.postgresql.database | quote }}
+      owner: {{ .Values.postgresql.user | quote }}
+      {{- if $cnpg.bootstrap.initdb.secret.name }}
+      secret:
+        name: {{ $cnpg.bootstrap.initdb.secret.name | quote }}
+      {{- end }}
+      encoding: {{ $cnpg.bootstrap.initdb.encoding | quote }}
+      {{- with $cnpg.bootstrap.initdb.localeCollate }}
+      localeCollate: {{ . | quote }}
+      {{- end }}
+      {{- with $cnpg.bootstrap.initdb.localeCType }}
+      localeCType: {{ . | quote }}
+      {{- end }}
+    {{- end }}
+  {{- if include "weave-pulse.cnpgRecoveryEnabled" . }}
+  externalClusters:
+    - name: origin
+      plugin:
+        name: barman-cloud.cloudnative-pg.io
+        parameters:
+          barmanObjectName: {{ $cnpg.bootstrap.recovery.objectStoreName | default (include "weave-pulse.cnpgObjectStoreName" .) | quote }}
+          serverName: {{ $cnpg.bootstrap.recovery.serverName | quote }}
+  {{- end }}
+  storage:
+    size: {{ $cnpg.storage.size | quote }}
+    {{- with $cnpg.storage.storageClassName }}
+    storageClass: {{ . | quote }}
+    {{- end }}
+  {{- with $cnpg.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  monitoring:
+    enablePodMonitor: {{ $cnpg.monitoring.enablePodMonitor }}
+  {{- with $cnpg.barmanCloudPlugin }}
+  {{- if .enabled }}
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      enabled: {{ .archiving }}
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: {{ include "weave-pulse.cnpgObjectStoreName" $ | quote }}
+        {{- with .serverName }}
+        serverName: {{ . | quote }}
+        {{- end }}
+  {{- end }}
+  {{- end }}
+{{- end }}

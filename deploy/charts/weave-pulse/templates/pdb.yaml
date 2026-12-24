@@ -1,0 +1,28 @@
+{{- if .Values.podDisruptionBudgets.enabled }}
+{{- range $key := list "api" "worker" "frontend" }}
+{{- $c := get $.Values $key }}
+{{- $auto := get $.Values.autoscaling $key }}
+{{- $maxReplicas := ternary $auto.maxReplicas $c.replicas $auto.enabled | int }}
+{{- if and $c.enabled (ge $maxReplicas 2) }}
+{{- $name := include "weave-pulse.componentName" (dict "ctx" $ "component" $key) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "weave-pulse.labels" (dict "ctx" $ "component" $key) | nindent 4 }}
+  {{- $ann := include "weave-pulse.annotations" (dict "ctx" $) }}
+  {{- with $ann }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "weave-pulse.selectorLabels" (dict "ctx" $ "component" $key) | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}

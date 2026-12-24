@@ -1,0 +1,22 @@
+{{- if .Values.api.enabled }}
+{{- include "weave-pulse.validate" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "weave-pulse.componentName" (dict "ctx" $ "component" "api") }}
+  labels:
+    {{- include "weave-pulse.labels" (dict "ctx" $ "component" "api") | nindent 4 }}
+  {{- with include "weave-pulse.annotations" (dict "ctx" $) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.api.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.api.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "weave-pulse.selectorLabels" (dict "ctx" $ "component" "api") | nindent 4 }}
+{{- end }}

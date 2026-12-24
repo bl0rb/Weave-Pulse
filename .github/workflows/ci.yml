@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  workflow_call:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Pulse backend
+    runs-on: ubuntu-26.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pulse_test
+          POSTGRES_PASSWORD: pulse_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pulse_test"
+          --health-interval 2s --health-timeout 3s --health-retries 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: python -m pip install --require-hashes -r backend/requirements.txt
+
+      - name: Install Helm
+        run: |
+          curl -fsSL https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz -o "$RUNNER_TEMP/helm.tgz"
+          echo "9318379b847e333460d33d291d4c088156299a26cd93d570a7f5d0c36e50b5bb  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP"
+          sudo mv "$RUNNER_TEMP/linux-amd64/helm" /usr/local/bin/helm
+          helm version --short
+
+      - name: Run backend test suite
+        run: pytest -q -m "not postgres" backend/tests
+
+      - name: Run PostgreSQL tests
+        run: pytest -q -m postgres backend/tests
+        env:
+          PULSE_TEST_DATABASE_URL: postgresql+psycopg://pulse_test:pulse_test@127.0.0.1:5432/postgres
+
+      - name: Audit backend dependencies
+        run: |
+          python -m pip install pip-audit==2.10.1
+          pip-audit --strict --requirement backend/requirements.txt
+
+      - name: Build image
+        run: docker build -f backend/Dockerfile -t weave-pulse:ci .
+
+  frontend:
+    name: Pulse frontend
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Check types
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Build image
+        run: docker build -t weave-pulse-frontend:ci .
+
+  chart:
+    name: Pulse Helm chart
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CLUSTER: pulse-ci
+      IMAGE_TAG: 0.0.0-ci
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Helm
+        run: |
+          curl -fsSL https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz -o "$RUNNER_TEMP/helm.tgz"
+          echo "9318379b847e333460d33d291d4c088156299a26cd93d570a7f5d0c36e50b5bb  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP"
+          sudo mv "$RUNNER_TEMP/linux-amd64/helm" /usr/local/bin/helm
+          helm version --short
+
+      - name: Lint chart
+        run: helm lint deploy/charts/weave-pulse
+
+      - name: Build images
+        run: |
+          docker build -f backend/Dockerfile --build-arg PULSE_VERSION="$IMAGE_TAG" -t "ghcr.io/bl0rb/weave-pulse:$IMAGE_TAG" .
+          docker build --build-arg PULSE_VERSION="$IMAGE_TAG" -t "ghcr.io/bl0rb/weave-pulse-frontend:$IMAGE_TAG" frontend
+
+      - name: Create cluster
+        run: |
+          kind create cluster --name "$CLUSTER" --wait 120s
+          kind load docker-image --name "$CLUSTER" \
+            "ghcr.io/bl0rb/weave-pulse:$IMAGE_TAG" "ghcr.io/bl0rb/weave-pulse-frontend:$IMAGE_TAG"
+
+      - name: Install chart
+        run: |
+          OUT=$(helm package deploy/charts/weave-pulse --version "$IMAGE_TAG" --app-version "$IMAGE_TAG" -d "$RUNNER_TEMP")
+          echo "$OUT"
+          helm install weave-pulse "$RUNNER_TEMP/weave-pulse-$IMAGE_TAG.tgz" \
+            --set secrets.create=true \
+            --set-string secrets.values.PULSE_SECRET_KEY="$(openssl rand -hex 32)" \
+            --set-string secrets.values.PULSE_UI_SESSION_SECRET="$(openssl rand -hex 32)" \
+            --set-string secrets.values.PULSE_POSTGRES_PASSWORD="$(openssl rand -hex 32)" \
+            --wait --timeout 5m
+
+      - name: Check release
+        run: |
+          kubectl exec deploy/weave-pulse-api -- python -m app.cli seed-demo --days 5 --answers-per-day 5
+          TOKEN=$(kubectl exec deploy/weave-pulse-api -- python -m app.cli create-token --label ci --tenant demo --installation weave-demo-01 --collection service --collection billing --collection hr --collection it --scope analytics:read | sed -n 's/^token (shown once, store it now): //p')
+          echo "::add-mask::$TOKEN"
+          kubectl port-forward svc/weave-pulse-api 8090:8000 &
+          kubectl port-forward svc/weave-pulse-frontend 3090:3000 &
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8090/health | tee health.json
+          jq -e --arg version "$IMAGE_TAG" '.version == $version' health.json
+          curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/v1/analytics/summary | jq -e '.requests > 0'
+          curl -fsS -o /dev/null --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3090/login
+          curl -fsS -H "Origin: http://127.0.0.1:3090" -H "Content-Type: application/json" -d "{\"token\":\"$TOKEN\"}" http://127.0.0.1:3090/api/session | jq -e '.me != null'
+
+      - name: Show cluster state
+        if: failure()
+        run: |
+          kubectl get pods -o wide
+          kubectl get events --sort-by=.lastTimestamp | tail -40
+          for part in api worker frontend postgres; do kubectl logs "deploy/weave-pulse-$part" --tail 60 || true; done

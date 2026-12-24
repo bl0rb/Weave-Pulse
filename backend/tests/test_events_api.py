@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import time
 from datetime import datetime, timedelta, timezone
@@ -232,6 +233,15 @@ def unreachable_storage():
     finally:
         app.dependency_overrides.pop(get_db, None)
         unreachable.dispose()
+
+
+def test_liveness_does_not_depend_on_storage(unreachable_storage):
+    assert unreachable_storage.get('/health').status_code == 503
+    response = unreachable_storage.get('/live')
+    assert response.status_code == 200
+    assert response.json()['status'] == 'healthy'
+    endpoint = next(route.endpoint for route in app.routes if getattr(route, 'path', None) == '/live')
+    assert inspect.iscoroutinefunction(endpoint)
 
 
 def test_storage_outage_during_authentication_is_503(unreachable_storage):

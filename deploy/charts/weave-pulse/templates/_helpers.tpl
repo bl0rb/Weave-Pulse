@@ -58,6 +58,14 @@ app.kubernetes.io/component: {{ .component }}
 {{- end }}
 {{- end -}}
 
+{{- define "weave-pulse.servicePodAnnotations" -}}
+{{- $own := dict -}}
+{{- if .ctx.Values.secrets.create -}}
+{{- $_ := set $own "checksum/secrets" (.ctx.Values.secrets.values | toJson | sha256sum) -}}
+{{- end -}}
+{{- include "weave-pulse.podAnnotations" (dict "ctx" .ctx "extra" (merge $own (default dict .extra))) -}}
+{{- end -}}
+
 {{- define "weave-pulse.podLabels" -}}
 {{- include "weave-pulse.selectorLabels" (dict "ctx" .ctx "component" .component) }}
 {{- with .ctx.Values.global.podLabels }}
@@ -115,6 +123,15 @@ app.kubernetes.io/component: {{ .component }}
 
 {{- define "weave-pulse.cnpgClusterName" -}}
 {{- printf "%s-pg" (include "weave-pulse.fullname" . | trunc 47 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "weave-pulse.cnpgObjectStoreName" -}}
+{{- .Values.postgresql.cnpg.barmanCloudPlugin.objectStoreName | default (include "weave-pulse.cnpgClusterName" .) -}}
+{{- end -}}
+
+{{- define "weave-pulse.cnpgRecoveryEnabled" -}}
+{{- $r := .Values.postgresql.cnpg.bootstrap.recovery | default dict -}}
+{{- if or $r.objectStoreName $r.serverName $r.targetTime -}}true{{- end -}}
 {{- end -}}
 
 {{- define "weave-pulse.postgresHost" -}}
@@ -490,6 +507,25 @@ lifecycle:
 {{- fail "postgresql.cnpg.barmanCloudPlugin.kmsKeyId wirkt nur mit encryption: aws:kms." -}}
 {{- end -}}
 {{- end -}}
+{{- if include "weave-pulse.cnpgRecoveryEnabled" . -}}
+{{- $r := $cnpg.bootstrap.recovery -}}
+{{- if not $r.serverName -}}
+{{- fail "postgresql.cnpg.bootstrap.recovery ist gesetzt, aber postgresql.cnpg.bootstrap.recovery.serverName ist leer." -}}
+{{- end -}}
+{{- if and (not $p.enabled) (not $r.objectStoreName) -}}
+{{- fail "postgresql.cnpg.bootstrap.recovery.objectStoreName fehlt. Ohne barmanCloudPlugin.enabled=true legt das Chart keinen ObjectStore an." -}}
+{{- end -}}
+{{- if and $p.enabled $p.archiving (eq (toString $r.serverName) (toString ($p.serverName | default (include "weave-pulse.cnpgClusterName" .)))) -}}
+{{- fail "postgresql.cnpg.barmanCloudPlugin.serverName muss sich von postgresql.cnpg.bootstrap.recovery.serverName unterscheiden, sonst archiviert der neue Cluster in die Sicherung, aus der er wiederhergestellt wird." -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "weave-pulse.requirePublicUrl" -}}
+{{- $url := (.Values.config.frontend | default dict).PULSE_UI_BASE_URL | default "" | toString | trim -}}
+{{- if and $url (not (regexMatch "^(?i:https?)://[^/?#\\s]\\S*$" $url)) -}}
+{{- fail "config.frontend.PULSE_UI_BASE_URL muss eine vollstaendige Adresse mit http:// oder https:// sein." -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "weave-pulse.validate" -}}
@@ -499,5 +535,6 @@ lifecycle:
 {{- $_ := include "weave-pulse.targetTokenNames" . -}}
 {{- include "weave-pulse.requireDbBudget" . -}}
 {{- include "weave-pulse.requireDrain" . -}}
+{{- include "weave-pulse.requirePublicUrl" . -}}
 {{- include "weave-pulse.requireResources" . -}}
 {{- end -}}

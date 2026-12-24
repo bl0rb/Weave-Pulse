@@ -1,6 +1,6 @@
 'use client';
 
-import { useSearchParams } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { FilterBar, SelectFilter } from '@/components/ui/filter-bar';
@@ -42,7 +42,9 @@ function SummaryStatus({ summary }: { summary: AnalyticsSummary }) {
 export function OverviewView() {
   const { t } = useI18n();
   const params = useSearchParams();
+  const router = useRouter();
   const { filters, query, setFilters, setParam, resetFilters, refreshDay } = useFilters();
+  const installationKnown = filters.installationId !== null;
 
   const granularities = availableGranularities(filters);
   const automatic = defaultGranularity(filters);
@@ -55,14 +57,15 @@ export function OverviewView() {
   const groupBy = groupOptions.find((option) => option === params.get('group')) ?? 'bot';
 
   const request: AnalyticsQuery = { ...query, granularity: chosen ?? automatic, group_by: groupBy };
-  const { data, error, loading, reload } = useResource(JSON.stringify(request), (signal) =>
+  const { data, error, loading, reload } = useResource(installationKnown ? JSON.stringify(request) : null, (signal) =>
     pulse.analyticsSummary(request, signal),
   );
 
   const botOptions = useBotOptions(query);
   const refresh = () => {
     refreshDay();
-    reload();
+    if (installationKnown) reload();
+    else router.refresh();
   };
   const tooManyGroups = error instanceof PulseApiError && error.code === 'too_many_group_values';
 
@@ -87,7 +90,11 @@ export function OverviewView() {
           onChange={(value) => setParam('granularity', value)}
         />
       </FilterBar>
-      {tooManyGroups ? (
+      {!installationKnown ? (
+        <Panel>
+          <EmptyState title={t('overview.noAnswers')}>{t('overview.noAnswers.text')}</EmptyState>
+        </Panel>
+      ) : tooManyGroups ? (
         <Notice
           tone="error"
           action={

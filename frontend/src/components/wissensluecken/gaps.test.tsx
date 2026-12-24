@@ -235,6 +235,15 @@ describe('GapsView', () => {
     ]);
   });
 
+  it('shows the empty state without requesting summaries while no installation is known', async () => {
+    show({ installations: [] });
+    expect(await screen.findByText('Keine Antworten im Zeitraum')).toBeTruthy();
+    await waitFor(() => expect(requested('/answers')).toHaveLength(1));
+    expect(requested('/analytics/summary')).toHaveLength(0);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('table', { name: 'Nach Wissensbereich' })).toBeNull();
+  });
+
   it('works without analytics access and then requests no summaries', async () => {
     show({ scopes: ['answers:read'] });
     await screen.findByRole('link', { name: /^Antwort vom/ });

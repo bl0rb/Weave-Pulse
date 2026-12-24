@@ -50,6 +50,28 @@ if [ "$#" -gt 0 ]; then
 fi
 
 if [ "${RUN_ALEMBIC_ON_STARTUP:-true}" = "true" ]; then
+  python - <<'PY'
+import sys
+
+from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+
+from app.core.db import engine
+
+script = ScriptDirectory.from_config(Config("alembic.ini"))
+known = {revision.revision for revision in script.walk_revisions()}
+with engine.connect() as connection:
+    current = MigrationContext.configure(connection).get_current_heads()
+for revision in current:
+    if revision not in known:
+        sys.exit(
+            f"ERROR: database revision '{revision}' is unknown to this image; a newer version has migrated the "
+            "database. Use the newer image, or back up the database and run "
+            f"'alembic downgrade {script.get_current_head()}' with the newer image first, or set "
+            "RUN_ALEMBIC_ON_STARTUP=false if this version works with the migrated schema."
+        )
+PY
   echo "Running alembic migrations..."
   alembic upgrade head
 else

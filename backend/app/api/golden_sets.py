@@ -274,6 +274,14 @@ def delete_golden_set(
     golden_set = find_golden_set(db, principal.tenant_id, name, version, for_update=True)
     if golden_set is None:
         return golden_set_not_found()
+    if principal.installation_id is not None:
+        elsewhere = select(EvalRun.id).where(
+            EvalRun.golden_set_id == golden_set.id, EvalRun.installation_id != principal.installation_id
+        )
+        if db.scalar(elsewhere.limit(1)) is not None:
+            return error_response(
+                409, 'golden_set_used_elsewhere', 'Other installations have runs of this golden set version'
+            )
     in_use = select(EvalRun.id).where(EvalRun.golden_set_id == golden_set.id, EvalRun.status.in_(ACTIVE_STATUSES))
     if db.scalar(in_use.limit(1)) is not None:
         return error_response(409, 'golden_set_in_use', 'A run of this golden set version is queued or running')

@@ -25,6 +25,12 @@ export function publicOrigin(): string | null {
   }
 }
 
+export function publicUrlProblem(): string | null {
+  const configured = process.env.PULSE_UI_BASE_URL?.trim();
+  if (!configured || (/^https?:\/\//i.test(configured) && URL.canParse(configured))) return null;
+  return 'PULSE_UI_BASE_URL must be a complete address starting with http:// or https://';
+}
+
 export function sessionSecretProblem(): string | null {
   const secret = process.env.PULSE_UI_SESSION_SECRET?.trim() ?? '';
   if (!secret) return process.env.NODE_ENV === 'production' ? 'PULSE_UI_SESSION_SECRET is required' : null;

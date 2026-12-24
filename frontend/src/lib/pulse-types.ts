@@ -112,7 +112,10 @@ export interface AnalyticsSummary extends MetricBlock {
   buckets: MetricBucket[] | null;
   group_by: GroupBy | null;
   groups: MetricGroup[] | null;
-  data_gaps: { feedback_unassigned: { pending: number | null; orphaned: number | null } };
+  data_gaps: {
+    events_failed: number | null;
+    feedback_unassigned: { pending: number | null; orphaned: number | null };
+  };
 }
 
 export interface PageQuery {

@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import and_, not_, or_, select
 from sqlalchemy.orm import Session, selectinload
@@ -171,7 +172,11 @@ def _answer_content(db: Session, answer: Answer, now: datetime) -> dict[str, Any
     )
     content: dict[str, Any] = {}
     for row in rows:
-        value = decrypt_content(row.ciphertext)
+        try:
+            value = decrypt_content(row.ciphertext)
+        except InvalidToken:
+            logger.error('content %s of answer %s cannot be decrypted, omitting it', row.kind, answer.answer_id)
+            continue
         if row.kind == 'feedback_text':
             content.setdefault('feedback_text', {})[str(row.feedback_revision)] = value
         else:

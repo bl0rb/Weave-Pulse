@@ -156,6 +156,7 @@ jobs:
           jq -e --arg version "$IMAGE_TAG" '.version == $version' health.json
           curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/v1/analytics/summary | jq -e '.requests > 0'
           curl -fsS -o /dev/null --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:3090/login
+          curl -fsS -H "Origin: http://127.0.0.1:3090" -H "Content-Type: application/json" -d "{\"token\":\"$TOKEN\"}" http://127.0.0.1:3090/api/session | jq -e '.me != null'
 
       - name: Show cluster state
         if: failure()

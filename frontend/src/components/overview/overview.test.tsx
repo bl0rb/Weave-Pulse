@@ -11,12 +11,13 @@ import { OverviewView } from './overview-view';
 const mocks = vi.hoisted(() => ({
   search: '',
   replace: vi.fn(),
+  refresh: vi.fn(),
   analyticsSummary: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({
   usePathname: () => '/',
-  useRouter: () => ({ replace: mocks.replace, refresh: vi.fn() }),
+  useRouter: () => ({ replace: mocks.replace, refresh: mocks.refresh }),
   useSearchParams: () => new URLSearchParams(mocks.search),
 }));
 vi.mock('@/lib/pulse-browser', () => ({ pulse: { analyticsSummary: mocks.analyticsSummary } }));
@@ -98,7 +99,7 @@ function summary(query: AnalyticsQuery, overrides: Partial<AnalyticsSummary> = {
           { value: 'service', ...block({ requests: 900 }) },
         ]
       : null,
-    data_gaps: { feedback_unassigned: { pending: 4, orphaned: 2 } },
+    data_gaps: { events_failed: 3, feedback_unassigned: { pending: 4, orphaned: 2 } },
     ...overrides,
   };
 }
@@ -124,6 +125,7 @@ const mainQueries = () =>
 beforeEach(() => {
   mocks.search = 'range=custom&from=2026-12-01&to=2026-12-04';
   mocks.replace.mockReset();
+  mocks.refresh.mockReset();
   mocks.analyticsSummary.mockReset();
 });
 afterEach(cleanup);
@@ -288,11 +290,12 @@ describe('OverviewView', () => {
     expect(gaps.textContent).toMatch(/Abgebrochene Anfragen40/);
     expect(gaps.textContent).toMatch(/Wartende Bewertungen4/);
     expect(gaps.textContent).toMatch(/Verwaiste Bewertungen2/);
+    expect(gaps.textContent).toMatch(/Nicht verarbeitete Ereignisse3/);
     cleanup();
-    answerWith({ data_gaps: { feedback_unassigned: { pending: null, orphaned: null } } });
+    answerWith({ data_gaps: { events_failed: null, feedback_unassigned: { pending: null, orphaned: null } } });
     mount({ scopes: ['analytics:read'] });
     const restricted = await screen.findByRole('region', { name: 'Datenlücken' });
-    expect(within(restricted).getAllByText('Nicht sichtbar')).toHaveLength(2);
+    expect(within(restricted).getAllByText('Nicht sichtbar')).toHaveLength(3);
     expect(within(restricted).queryByText('Ausgeblendet')).toBeNull();
   });
 
@@ -301,6 +304,17 @@ describe('OverviewView', () => {
     mount();
     expect(await screen.findByText('Keine Antworten im Zeitraum')).toBeTruthy();
     expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  it('shows the empty state without requests while no installation is known', async () => {
+    answerWith();
+    mount({ installations: [] });
+    expect(await screen.findByText('Keine Antworten im Zeitraum')).toBeTruthy();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Aktualisieren' }));
+    expect(mocks.refresh).toHaveBeenCalledOnce();
+    expect(mocks.analyticsSummary).not.toHaveBeenCalled();
   });
 
   it('explains a chart whose periods are all suppressed', async () => {

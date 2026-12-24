@@ -129,6 +129,8 @@ export const common: Record<keyof typeof de, string> = {
   'error.golden_set_conflict': 'This version already exists with different content.',
   'error.golden_set_in_use':
     'A run with this version is queued or running. Please wait for it to finish or stop it.',
+  'error.golden_set_used_elsewhere':
+    'Other installations have runs with this version. Only a token that is valid for all installations can delete it.',
   'error.too_many_group_values':
     'This metadata key has too many different values for a breakdown. Please group differently; single values can be entered in the filter above.',
   'error.group_by_conflict':

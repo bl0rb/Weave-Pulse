@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import secrets
 import uuid
 from datetime import datetime, timezone
 
@@ -370,6 +371,24 @@ def test_content_is_returned_and_access_is_logged(writer_token, caplog):
     with caplog.at_level(logging.INFO, logger='app.api.answers'):
         assert get(token, f'/v1/answers/{answer_id}').json()['content'] is None
     assert not [record for record in caplog.records if record.name == 'app.api.answers']
+
+
+def test_undecryptable_content_is_omitted(writer_token, monkeypatch, caplog):
+    answer_id = new_uuid()
+    ingest(writer_token, content_event(answer_id))
+    monkeypatch.setattr(settings, 'secret_key', secrets.token_hex(32))
+    feedback = feedback_event(answer_id, occurred_at='2026-12-01T12:00:00Z')
+    feedback['profile'] = 'full'
+    feedback['data']['content'] = {'feedback_text': 'Hat geholfen'}
+    ingest(writer_token, feedback)
+    with caplog.at_level(logging.ERROR, logger='app.api.answers'):
+        response = get(
+            reader(scopes=('answers:read', 'content:read')), f'/v1/answers/{answer_id}', include_content='true'
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()['content'] == {'feedback_text': {'1': 'Hat geholfen'}}
+    messages = [record.getMessage() for record in caplog.records if record.name == 'app.api.answers']
+    assert len(messages) == 3 and all(answer_id in message for message in messages)
 
 
 def test_erased_content_is_not_returned(writer_token):

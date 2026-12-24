@@ -8,7 +8,7 @@ metadata:
   name: {{ include "weave-pulse.cnpgClusterName" . }}
   labels:
     {{- include "weave-pulse.labels" (dict "ctx" $ "component" "postgres") | nindent 4 }}
-  {{- $ann := include "weave-pulse.annotations" (dict "ctx" $ "extra" $cnpg.annotations) }}
+  {{- $ann := include "weave-pulse.annotations" (dict "ctx" $ "extra" (merge (deepCopy (default dict $cnpg.annotations)) (dict "helm.sh/resource-policy" "keep"))) }}
   {{- with $ann }}
   annotations:
     {{- . | nindent 4 }}
@@ -47,6 +47,20 @@ spec:
       {{- toYaml . | nindent 6 }}
     {{- end }}
   bootstrap:
+    {{- if include "weave-pulse.cnpgRecoveryEnabled" . }}
+    recovery:
+      source: origin
+      database: {{ .Values.postgresql.database | quote }}
+      owner: {{ .Values.postgresql.user | quote }}
+      {{- if $cnpg.bootstrap.initdb.secret.name }}
+      secret:
+        name: {{ $cnpg.bootstrap.initdb.secret.name | quote }}
+      {{- end }}
+      {{- with $cnpg.bootstrap.recovery.targetTime }}
+      recoveryTarget:
+        targetTime: {{ . | quote }}
+      {{- end }}
+    {{- else }}
     initdb:
       database: {{ .Values.postgresql.database | quote }}
       owner: {{ .Values.postgresql.user | quote }}
@@ -61,6 +75,16 @@ spec:
       {{- with $cnpg.bootstrap.initdb.localeCType }}
       localeCType: {{ . | quote }}
       {{- end }}
+    {{- end }}
+  {{- if include "weave-pulse.cnpgRecoveryEnabled" . }}
+  externalClusters:
+    - name: origin
+      plugin:
+        name: barman-cloud.cloudnative-pg.io
+        parameters:
+          barmanObjectName: {{ $cnpg.bootstrap.recovery.objectStoreName | default (include "weave-pulse.cnpgObjectStoreName" .) | quote }}
+          serverName: {{ $cnpg.bootstrap.recovery.serverName | quote }}
+  {{- end }}
   storage:
     size: {{ $cnpg.storage.size | quote }}
     {{- with $cnpg.storage.storageClassName }}
@@ -79,7 +103,7 @@ spec:
       enabled: {{ .archiving }}
       isWALArchiver: true
       parameters:
-        barmanObjectName: {{ default (include "weave-pulse.cnpgClusterName" $) .objectStoreName | quote }}
+        barmanObjectName: {{ include "weave-pulse.cnpgObjectStoreName" $ | quote }}
         {{- with .serverName }}
         serverName: {{ . | quote }}
         {{- end }}

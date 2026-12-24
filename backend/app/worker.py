@@ -4,7 +4,7 @@ import signal
 import threading
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import ColumnElement, delete, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import require_secure_secret_key, settings
@@ -44,7 +44,10 @@ def _record_failure(db: Session, job_id: int, exc: Exception) -> None:
     if exhausted and inbox.event_name != ERASURE_EVENT:
         job.status = JOB_FAILED
         job.finished_at = now
-        inbox.status = 'failed'
+        inbox.status = JOB_FAILED
+        logger.error(
+            'event %s not processed after %s attempts, waiting for retry-failed-events', inbox.event_id, job.attempts
+        )
     else:
         job.available_at = now + _retry_delay(job.attempts)
         if exhausted:
@@ -77,26 +80,28 @@ def process_next_job(db: Session) -> bool:
     return True
 
 
-def reopen_failed_erasures(db: Session) -> int:
-    failed = (
-        select(EventInbox.id)
-        .join(ProcessingJob, ProcessingJob.inbox_id == EventInbox.id)
-        .where(ProcessingJob.status == JOB_FAILED, EventInbox.event_name == ERASURE_EVENT)
-    )
-    inbox_ids = list(db.scalars(failed))
-    if inbox_ids:
-        db.execute(update(EventInbox).where(EventInbox.id.in_(inbox_ids)).values(status='pending'))
+def reopen_failed_jobs(db: Session, *conditions: ColumnElement[bool]) -> int:
+    inbox_ids = select(EventInbox.id).where(*conditions)
+    reopened = db.execute(
+        update(ProcessingJob)
+        .where(ProcessingJob.status == JOB_FAILED, ProcessingJob.inbox_id.in_(inbox_ids))
+        .values(status=JOB_PENDING, attempts=0, finished_at=None, available_at=datetime.now(timezone.utc)),
+        execution_options={'synchronize_session': False},
+    ).rowcount
+    if reopened:
+        pending = select(ProcessingJob.inbox_id).where(ProcessingJob.status == JOB_PENDING)
         db.execute(
-            update(ProcessingJob)
-            .where(ProcessingJob.inbox_id.in_(inbox_ids))
-            .values(status=JOB_PENDING, finished_at=None, available_at=datetime.now(timezone.utc))
+            update(EventInbox)
+            .where(EventInbox.status == JOB_FAILED, EventInbox.id.in_(pending))
+            .values(status=JOB_PENDING),
+            execution_options={'synchronize_session': False},
         )
-    return len(inbox_ids)
+    return reopened
 
 
 def run_maintenance(db: Session) -> None:
     db.execute(delete(ProcessingJob).where(ProcessingJob.status == JOB_DONE))
-    reopened = reopen_failed_erasures(db)
+    reopened = reopen_failed_jobs(db, EventInbox.event_name == ERASURE_EVENT)
     orphaned = orphan_pending_feedback(db)
     purged = purge_expired_content(db)
     purged_inbox = purge_expired_inbox_content(db)

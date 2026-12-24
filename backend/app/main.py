@@ -109,6 +109,11 @@ async def storage_unavailable(request: Request, exc: Exception) -> Response:
     return error_response(503, 'unavailable', 'Storage is unavailable', headers={'Retry-After': '5'})
 
 
+@app.get('/live', response_model=HealthResponse)
+async def liveness() -> HealthResponse:
+    return HealthResponse(status='healthy', version=pulse_version())
+
+
 @app.get('/health', response_model=HealthResponse)
 def healthcheck(db: Session = Depends(get_db)) -> HealthResponse:
     db.execute(text('SELECT 1'))

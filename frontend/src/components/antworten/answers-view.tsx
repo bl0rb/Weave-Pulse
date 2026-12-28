@@ -1,14 +1,17 @@
 'use client';
 
+import type { ReactNode } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { useBotOptions } from '@/components/overview/use-bot-options';
-import { Badge, StateBadge } from '@/components/ui/badge';
+import { StateBadge } from '@/components/ui/badge';
 import { PagedTable, type Column } from '@/components/ui/data-table';
 import { FilterBar, SelectFilter } from '@/components/ui/filter-bar';
 import { Page, Panel } from '@/components/ui/page';
 import { EmptyState } from '@/components/ui/states';
+import { Term } from '@/components/ui/term';
 import { useI18n } from '@/i18n/provider';
+import { collectionLabels } from '@/lib/collections';
 import { NO_VALUE } from '@/lib/format';
 import { pulse } from '@/lib/pulse-browser';
 import type { AnswerSummary, Outcome, Rating } from '@/lib/pulse-types';
@@ -30,6 +33,15 @@ function CitedSources({ answer }: { answer: AnswerSummary }) {
   return <>{t('answers.table.citedOf', { cited: formatNumber(answer.cited_source_count), total })}</>;
 }
 
+function TwoLines({ main, children }: { main: ReactNode; children: ReactNode }) {
+  return (
+    <>
+      <span className="block">{main}</span>
+      <span className="block text-[12px] text-[var(--muted)]">{children}</span>
+    </>
+  );
+}
+
 export function AnswersView() {
   const { t, formatDateTime, formatDuration } = useI18n();
   const term = useTerm();
@@ -48,21 +60,38 @@ export function AnswersView() {
     {
       key: 'time',
       header: t('answers.table.time'),
+      className: 'whitespace-nowrap',
       render: (answer) => (
-        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <Link className="pulse-table-link whitespace-nowrap" href={answerHref(answer, search)} prefetch={false}>
-            {formatDateTime(answer.occurred_at)}
-          </Link>
-          {answer.is_benchmark && <Badge tone="working">{t('answers.benchmark')}</Badge>}
-          {answer.conflict && <Badge tone="warning">{t('answers.conflict')}</Badge>}
-        </span>
+        <TwoLines
+          main={
+            <Link className="pulse-table-link" href={answerHref(answer, search)} prefetch={false}>
+              {formatDateTime(answer.occurred_at)}
+            </Link>
+          }
+        >
+          {term('common.channel', answer.channel)}
+          {answer.is_benchmark && (
+            <>
+              {' · '}
+              <span className="font-semibold text-[var(--proc)]">{t('answers.benchmark')}</span>
+            </>
+          )}
+          {answer.conflict && (
+            <>
+              {' · '}
+              <span className="font-semibold text-[var(--warn)]">{t('answers.conflict')}</span>
+            </>
+          )}
+        </TwoLines>
       ),
     },
     {
       key: 'bot',
-      header: t('answers.table.bot'),
+      header: t('answers.table.botAndCollections'),
       className: 'min-w-[150px] [overflow-wrap:anywhere]',
-      render: (answer) => answer.bot_id,
+      render: (answer) => (
+        <TwoLines main={answer.bot_id}>{collectionLabels(answer.collection_scope, t) || NO_VALUE}</TwoLines>
+      ),
     },
     {
       key: 'outcome',
@@ -80,27 +109,16 @@ export function AnswersView() {
       render: (answer) => <StateBadge kind="rating" value={answer.feedback.rating} />,
     },
     {
-      key: 'collections',
-      header: t('answers.table.collections'),
-      render: (answer) => answer.collection_scope.join(', ') || NO_VALUE,
-    },
-    {
       key: 'cited',
-      header: t('answers.table.cited'),
+      header: <Term hint={t('common.hint.citedSources')}>{t('answers.table.cited')}</Term>,
       numeric: true,
       render: (answer) => <CitedSources answer={answer} />,
     },
     {
       key: 'duration',
-      header: t('answers.table.duration'),
+      header: <Term hint={t('common.hint.latency')}>{t('answers.table.duration')}</Term>,
       numeric: true,
       render: (answer) => formatDuration(answer.duration_ms),
-    },
-    {
-      key: 'channel',
-      header: t('answers.table.channel'),
-      className: 'whitespace-nowrap',
-      render: (answer) => term('common.channel', answer.channel),
     },
   ];
 

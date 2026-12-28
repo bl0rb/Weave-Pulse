@@ -3,11 +3,11 @@ import sys
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.core.auth import SCOPES, issue_token
 from app.core.db import SessionLocal
-from app.models.models import ApiToken
+from app.models.models import ApiToken, EvalReport
 from app.services.demo_seed import seed_demo
 from app.worker import reopen_failed_jobs
 
@@ -54,8 +54,11 @@ def run_revoke_token(*, token_id: str) -> int:
             return 1
         if token.revoked_at is None:
             token.revoked_at = datetime.now(timezone.utc)
-            db.commit()
+        reports = db.execute(delete(EvalReport).where(EvalReport.created_by_token_id == parsed)).rowcount
+        db.commit()
         print(f'revoked token {token_id}')
+        if reports:
+            print(f'removed {reports} report links created with it')
     return 0
 
 

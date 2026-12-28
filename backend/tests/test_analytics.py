@@ -293,6 +293,15 @@ def test_unauthorized_collections_are_invisible_in_aggregates(writer_token, no_s
     assert [group['value'] for group in grouped['groups']] == ['service']
 
 
+def test_answers_without_a_collection_count_for_tokens_with_the_none_right(writer_token, no_suppression):
+    ingest(writer_token, completed_event(), completed_event(collection_scope=(), outcome='no_context'))
+    report = summary_ok(reader(allowed_collections=('service', '__none__')), group_by='collection')
+    assert report['requests'] == 2
+    assert report['no_context_rate'] == {'value': 0.5, 'n': 2}
+    assert [(group['value'], group['requests']) for group in report['groups']] == [('__none__', 1), ('service', 1)]
+    assert summary_ok(reader(allowed_collections=('service',)))['requests'] == 1
+
+
 def test_other_tenant_and_installation_are_invisible(writer_token, no_suppression):
     ingest(writer_token, completed_event())
     other_tenant = make_token(('analytics:read',), tenant_id='other', installation_id=INSTALLATION,

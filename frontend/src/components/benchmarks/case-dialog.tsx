@@ -7,6 +7,7 @@ import { DataTable, type Column } from '@/components/ui/data-table';
 import { Dialog } from '@/components/ui/dialog';
 import { Facts } from '@/components/ui/page';
 import { EmptyState, Notice } from '@/components/ui/states';
+import { Term } from '@/components/ui/term';
 import { useI18n } from '@/i18n/provider';
 import { NO_VALUE } from '@/lib/format';
 import type { RunCaseResult } from '@/lib/pulse-types';
@@ -79,8 +80,8 @@ export function CaseDialog({
               label: t('benchmarks.results.outcome'),
               value: <StateBadge kind="outcome" value={result.outcome} />,
             },
-            { key: 'latency', label: t('benchmarks.results.latency'), value: formatDuration(result.chat_latency_ms) },
-            { key: 'search', label: t('benchmarks.case.searchLatency'), value: formatDuration(result.search_latency_ms) },
+            { key: 'latency', label: <Term hint={t('common.hint.latency')}>{t('benchmarks.results.latency')}</Term>, value: formatDuration(result.chat_latency_ms) },
+            { key: 'search', label: <Term hint={t('common.hint.searchLatency')}>{t('benchmarks.case.searchLatency')}</Term>, value: formatDuration(result.search_latency_ms) },
             {
               key: 'answer',
               label: t('benchmarks.case.answerId'),

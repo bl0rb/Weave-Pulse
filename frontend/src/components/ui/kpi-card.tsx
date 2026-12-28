@@ -26,7 +26,7 @@ export function KpiCard({
   href,
   color,
 }: {
-  label: string;
+  label: ReactNode;
   value: string | null;
   n?: number | null;
   suppressed?: boolean;
@@ -36,11 +36,10 @@ export function KpiCard({
   color?: string;
 }) {
   const { t, formatNumber } = useI18n();
-  const minGroupSize = useSession().me.min_group_size;
   const empty = !suppressed && value === null;
   const sample = n === null || n === undefined ? null : t('common.kpi.sample', { n: formatNumber(n) });
   const note = suppressed
-    ? t('common.suppressed.note', { min: minGroupSize })
+    ? <SuppressedNote />
     : empty
       ? t('common.kpi.noData')
       : sample;
@@ -85,6 +84,11 @@ export function KpiCard({
       {body}
     </div>
   );
+}
+
+function SuppressedNote() {
+  const { t } = useI18n();
+  return <>{t('common.suppressed.note', { min: useSession().me.min_group_size })}</>;
 }
 
 export function SuppressedValue({ size = 14 }: { size?: number }) {

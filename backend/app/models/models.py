@@ -368,6 +368,21 @@ class EvalRunCollection(Base):
     collection: Mapped[str] = mapped_column(String(500), primary_key=True)
 
 
+class EvalReport(Base):
+    __tablename__ = 'eval_reports'
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey('eval_runs.id', ondelete='CASCADE'), nullable=False, index=True
+    )
+    token_sha256: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    created_by_token_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+    run: Mapped[EvalRun] = relationship()
+
+
 class EvalTarget(Base):
     __tablename__ = 'eval_targets'
 

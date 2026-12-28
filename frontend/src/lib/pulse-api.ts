@@ -11,6 +11,7 @@ import type {
   GoldenSetSummary,
   Me,
   PageQuery,
+  ReportLink,
   RunAccepted,
   RunComparison,
   RunDetail,
@@ -63,6 +64,14 @@ export function createPulseApi(request: PulseRequest) {
     getRun: (runId: string, signal?: AbortSignal) => request<RunDetail>(`/eval/runs/${segment(runId)}`, { signal }),
     createRun: (body: RunInput) => request<RunAccepted>('/eval/runs', { method: 'POST', body }),
     cancelRun: (runId: string) => request<CancelAccepted>(`/eval/runs/${segment(runId)}/cancel`, { method: 'POST' }),
+    listReports: (runId: string, signal?: AbortSignal) =>
+      request<{ items: ReportLink[] }>(`/eval/runs/${segment(runId)}/reports`, { signal }),
+    createReport: (runId: string, expiresDays: number) =>
+      request<ReportLink & { token: string }>(`/eval/runs/${segment(runId)}/reports`, {
+        method: 'POST',
+        body: { expires_days: expiresDays },
+      }),
+    deleteReport: (reportId: string) => request<void>(`/eval/reports/${segment(reportId)}`, { method: 'DELETE' }),
     compareRun: (runId: string, baselineId?: string, signal?: AbortSignal) =>
       request<RunComparison>(withQuery(`/eval/runs/${segment(runId)}/compare`, { baseline_id: baselineId }), { signal }),
   };

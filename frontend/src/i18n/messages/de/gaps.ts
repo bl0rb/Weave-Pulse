@@ -14,7 +14,7 @@ export const gaps = {
   'groups.completed': 'Abgeschlossen',
   'groups.empty': 'Keine Antworten in diesem Zeitraum',
   'groups.showAll': 'Alle Bereiche zeigen',
-  'groups.showAnswers': '{value} – {kind} in {collection}: Antworten zeigen',
+  'groups.showAnswers': '{value} – {kind} ({collection}): Antworten zeigen',
   'groups.noAnalytics':
     'Anzahl und Entwicklung je Wissensbereich brauchen ein Token mit Zugriff auf Auswertungen. Die Antworten unten sind trotzdem vollständig.',
 
@@ -22,13 +22,13 @@ export const gaps = {
   'change.suppressed': 'Vergleich ausgeblendet',
 
   'trend.title': 'Entwicklung',
-  'trend.titleCollection': 'Entwicklung in {collection}',
+  'trend.titleCollection': 'Entwicklung: {collection}',
   'trend.hint.day': 'Anzahl je Tag',
   'trend.hint.week': 'Anzahl je Woche',
   'trend.hint.month': 'Anzahl je Monat',
 
   'answers.title': 'Zu prüfende Antworten',
-  'answers.titleCollection': 'Zu prüfende Antworten in {collection}',
+  'answers.titleCollection': 'Zu prüfende Antworten: {collection}',
   'answers.hint': 'Neueste zuerst, ohne Benchmark-Antworten',
   'answers.kind': 'Art der Lücke',
   'answers.time': 'Zeitpunkt',

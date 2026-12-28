@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import require_secure_secret_key, settings
 from app.core.db import SessionLocal
-from app.models.models import EventInbox, ProcessingJob
+from app.models.models import EvalReport, EventInbox, ProcessingJob
 from app.services.eval_runner import process_next_eval_step
 from app.services.event_validation import ERASURE_EVENT
 from app.services.projection import (
@@ -101,6 +101,7 @@ def reopen_failed_jobs(db: Session, *conditions: ColumnElement[bool]) -> int:
 
 def run_maintenance(db: Session) -> None:
     db.execute(delete(ProcessingJob).where(ProcessingJob.status == JOB_DONE))
+    db.execute(delete(EvalReport).where(EvalReport.expires_at <= datetime.now(timezone.utc)))
     reopened = reopen_failed_jobs(db, EventInbox.event_name == ERASURE_EVENT)
     orphaned = orphan_pending_feedback(db)
     purged = purge_expired_content(db)

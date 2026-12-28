@@ -2,20 +2,18 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { Ban, GitCompareArrows } from 'lucide-react';
+import { Ban, GitCompareArrows, Share2 } from 'lucide-react';
 import { BackLink } from '@/components/back-link';
 import { Badge, StateBadge } from '@/components/ui/badge';
 import { Button, buttonVariants } from '@/components/ui/button';
-import { DataTable, type Column } from '@/components/ui/data-table';
 import { ConfirmDialog } from '@/components/ui/dialog';
-import { KpiCard, KpiGrid } from '@/components/ui/kpi-card';
 import { Facts, Page, Panel } from '@/components/ui/page';
 import { EmptyState, ErrorState, LoadingState, Notice } from '@/components/ui/states';
+import { Term } from '@/components/ui/term';
 import { useI18n } from '@/i18n/provider';
-import { NO_VALUE } from '@/lib/format';
 import { pulse } from '@/lib/pulse-browser';
 import { PulseApiError } from '@/lib/pulse-error';
-import type { MeanCell, RunDetail, RunMetrics } from '@/lib/pulse-types';
+import type { RunDetail } from '@/lib/pulse-types';
 import { useSession } from '@/lib/session-context';
 import { useResource } from '@/lib/use-resource';
 import { ComparisonSummary } from './comparison-summary';
@@ -24,14 +22,13 @@ import {
   comparePath,
   goldenSetPath,
   isActive,
-  MEASUREMENTS,
-  metricLabel,
-  rankMetricKeys,
   runDuration,
   runPath,
 } from './model';
+import { ExportRunDialog } from './export-run-dialog';
+import { Metrics } from './run-metrics';
 import { RunResults } from './run-results';
-import { formatScore, measurementLabel, messageOr, versionLabel } from './shared';
+import { messageOr, versionLabel } from './shared';
 
 const POLL_MS = 3000;
 const POLL_MS_PER_CASE = 20;
@@ -40,6 +37,7 @@ const POLL_MS_AFTER_ERROR = 15_000;
 export function RunView({ runId }: { runId: string }) {
   const { t } = useI18n();
   const [cancelling, setCancelling] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const { data: run, error, loading, reload } = useResource(runId, (signal) => pulse.getRun(runId, signal));
   const missing = error instanceof PulseApiError && error.status === 404;
   const active = run !== undefined && isActive(run) && !missing;
@@ -84,6 +82,12 @@ export function RunView({ runId }: { runId: string }) {
             >
               <Ban size={16} aria-hidden="true" />
               {t(run.cancel_requested ? 'benchmarks.run.cancelRequested' : 'benchmarks.run.cancel')}
+            </Button>
+          )}
+          {run.status === 'completed' && (
+            <Button type="button" variant="outline" onClick={() => setExporting(true)}>
+              <Share2 size={16} aria-hidden="true" />
+              {t('benchmarks.export.open')}
             </Button>
           )}
           {run.status === 'completed' && (
@@ -133,6 +137,7 @@ export function RunView({ runId }: { runId: string }) {
       )}
       {run.versions && Object.keys(run.versions).length > 0 && <Versions versions={run.versions} />}
       <RunResults results={run.results} installationId={run.installation_id} />
+      {exporting && <ExportRunDialog run={run} onClose={() => setExporting(false)} />}
       {cancelling && (
         <ConfirmDialog
           danger
@@ -202,7 +207,7 @@ function RunFacts({ run }: { run: RunDetail }) {
           },
           {
             key: 'coverage',
-            label: t('benchmarks.run.minCoverage'),
+            label: <Term hint={t('common.hint.minCoverage')}>{t('benchmarks.run.minCoverage')}</Term>,
             value: formatPercent(run.config.min_coverage),
           },
           { key: 'created', label: t('benchmarks.run.created'), value: formatDateTime(run.created_at) },
@@ -213,93 +218,6 @@ function RunFacts({ run }: { run: RunDetail }) {
         ]}
       />
     </Panel>
-  );
-}
-
-function Metrics({ metrics }: { metrics: RunMetrics }) {
-  const { t, ...format } = useI18n();
-  const { formatDuration, formatNumber, formatPercent } = format;
-  const chatLatency = metrics.latency_ms.chat;
-  const sample = (n: number | null) => t('common.kpi.sample', { n: formatNumber(n) });
-  const measured = (value: string, empty: boolean, hint: string) => ({
-    value: empty ? NO_VALUE : value,
-    hint: empty ? t('benchmarks.notMeasured') : hint,
-  });
-
-  type Row = { key: string; label: string; cell: (name: (typeof MEASUREMENTS)[number]) => string };
-  const rows: Row[] = [
-    ...rankMetricKeys(metrics.chat, metrics.search).map((key) => ({
-      key,
-      label: metricLabel(key),
-      cell: (name: (typeof MEASUREMENTS)[number]) => {
-        const cell = metrics[name][key] as MeanCell | undefined;
-        return cell && cell.value !== null ? `${formatScore(format, key, cell.value)} (${sample(cell.n)})` : NO_VALUE;
-      },
-    })),
-    {
-      key: 'comparable',
-      label: t('benchmarks.metrics.comparableCases'),
-      cell: (name) => formatNumber(metrics[name].comparable_cases),
-    },
-    {
-      key: 'median',
-      label: t('benchmarks.metrics.latency.median'),
-      cell: (name) => formatDuration(metrics.latency_ms[name].median),
-    },
-    {
-      key: 'p95',
-      label: t('benchmarks.metrics.latency.p95'),
-      cell: (name) => formatDuration(metrics.latency_ms[name].p95),
-    },
-  ];
-  const columns: Column<Row>[] = [
-    { key: 'metric', header: t('benchmarks.metrics.metric'), render: (row) => row.label },
-    ...MEASUREMENTS.map((name) => ({
-      key: name,
-      header: measurementLabel(t, name),
-      numeric: true,
-      render: (row: Row) => row.cell(name),
-    })),
-  ];
-
-  return (
-    <>
-      <KpiGrid label={t('benchmarks.metrics.title')}>
-        <KpiCard
-          label={t('benchmarks.metrics.cases')}
-          value={t('benchmarks.compare.pairedValue', {
-            paired: formatNumber(metrics.completed),
-            cases: formatNumber(metrics.cases),
-          })}
-          hint={t('benchmarks.metrics.casesHint', { errors: formatNumber(metrics.errors) })}
-        />
-        <KpiCard label={t('benchmarks.metrics.coverage')} value={formatPercent(metrics.coverage)} />
-        <KpiCard
-          label={t('benchmarks.metrics.outcomeAccuracy')}
-          {...measured(
-            formatPercent(metrics.outcome_accuracy.value),
-            metrics.outcome_accuracy.value === null,
-            sample(metrics.outcome_accuracy.n),
-          )}
-        />
-        <KpiCard
-          label={t('benchmarks.metrics.chatLatency')}
-          {...measured(
-            formatDuration(chatLatency.median),
-            chatLatency.median === null,
-            t('benchmarks.metrics.p95', { value: formatDuration(chatLatency.p95) }),
-          )}
-        />
-      </KpiGrid>
-      <Panel title={t('benchmarks.metrics.rankTitle')} hint={t('benchmarks.metrics.rankHint')}>
-        <DataTable
-          caption={t('benchmarks.metrics.rankTitle')}
-          columns={columns}
-          rows={rows}
-          rowKey={(row) => row.key}
-        />
-      </Panel>
-    </>
   );
 }
 

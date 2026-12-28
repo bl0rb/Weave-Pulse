@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { translate } from '@/i18n/messages';
+import type { Translate } from '@/i18n/provider';
+import { NONE_COLLECTION, collectionLabel, collectionLabels } from '@/lib/collections';
 import type { AnalyticsSummary, AnswerSummary, Me, MetricBlock, RateCell } from '@/lib/pulse-types';
 import { SessionProvider } from '@/lib/session-context';
 import { jsonResponse, makeMe } from '@/test-stubs/fixtures';
@@ -114,6 +117,14 @@ describe('gap data', () => {
   });
 });
 
+describe('collection labels', () => {
+  it('names answers without a knowledge space', () => {
+    const t: Translate = (key, vars) => translate('de', key, vars);
+    expect(collectionLabel('service', t)).toBe('service');
+    expect(collectionLabels(['service', NONE_COLLECTION], t)).toBe('service, Ohne Wissensbereich');
+  });
+});
+
 describe('GapsView', () => {
   let requests: URL[];
 
@@ -149,6 +160,14 @@ describe('GapsView', () => {
     );
   const requested = (path: string) => requests.filter((url) => url.pathname === `/api/pulse${path}`);
 
+  it('labels a filter for answers without a knowledge space even without the right to them', () => {
+    navigation.search = `collection=${NONE_COLLECTION}`;
+    show();
+    const filter = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Wissensbereich' });
+    expect(filter.value).toBe(NONE_COLLECTION);
+    expect(filter.selectedOptions[0].textContent).toBe('Ohne Wissensbereich');
+  });
+
   it('lists collections with counts, marks small groups and links to the answers', async () => {
     show();
     const table = await screen.findByRole('table', { name: 'Nach Wissensbereich' });
@@ -161,7 +180,7 @@ describe('GapsView', () => {
     expect(billing.textContent).not.toMatch(/\d/);
     expect(
       within(service)
-        .getByRole('link', { name: '5 – Rückfrage gestellt in service: Antworten zeigen' })
+        .getByRole('link', { name: '5 – Rückfrage gestellt (service): Antworten zeigen' })
         .getAttribute('href'),
     ).toBe('/wissensluecken?collection=service&gap=clarify#gap-answers');
 
@@ -186,8 +205,8 @@ describe('GapsView', () => {
       null,
     ]);
     expect(summaries.find((params) => params.has('granularity'))?.get('collection')).toBe('service');
-    expect(screen.getByRole('button', { name: 'Negativ bewertet' }).getAttribute('aria-pressed')).toBe('true');
-    fireEvent.click(screen.getByRole('button', { name: 'Rückfrage gestellt' }));
+    expect(screen.getByRole('button', { name: 'Negativ bewertet', pressed: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Rückfrage gestellt', pressed: false }));
     expect(navigation.replace).toHaveBeenCalledWith('/wissensluecken?collection=service&gap=clarify', { scroll: false });
   });
 

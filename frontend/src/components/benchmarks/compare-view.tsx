@@ -1,10 +1,12 @@
 'use client';
 
+import type { ReactNode } from 'react';
 import { BackLink } from '@/components/back-link';
 import { CursorPagination, DataTable, type Column } from '@/components/ui/data-table';
 import { SelectFilter } from '@/components/ui/filter-bar';
 import { Page, Panel } from '@/components/ui/page';
 import { EmptyState, ErrorState, LoadingState, Notice } from '@/components/ui/states';
+import { Term } from '@/components/ui/term';
 import { useI18n } from '@/i18n/provider';
 import { pulse } from '@/lib/pulse-browser';
 import type { MetricDelta, RunComparison, RunDetail } from '@/lib/pulse-types';
@@ -12,8 +14,8 @@ import { useResource } from '@/lib/use-resource';
 import { useUrlParams } from '@/lib/use-url-params';
 import { CompareCases } from './compare-cases';
 import { ComparisonSummary } from './comparison-summary';
-import { MEASUREMENTS, metricLabel, rankMetricKeys, runPath } from './model';
-import { Delta, formatScore, measurementLabel, messageOr, runLabel } from './shared';
+import { MEASUREMENTS, rankMetricKeys, runPath } from './model';
+import { Delta, MetricTerm, formatScore, measurementLabel, messageOr, runLabel } from './shared';
 import { useLocalPages } from './use-local-pages';
 
 export function CompareView({ runId }: { runId: string }) {
@@ -111,7 +113,7 @@ function ComparisonDetails({ comparison }: { comparison: RunComparison }) {
 interface DeltaRow {
   key: string;
   measurement: string;
-  label: string;
+  label: ReactNode;
   metric: string;
   cell: MetricDelta;
 }
@@ -122,7 +124,7 @@ function MetricDeltaTable({ comparison: { metrics } }: { comparison: RunComparis
     {
       key: 'outcome',
       measurement: measurementLabel(t, 'outcome'),
-      label: t('benchmarks.compare.outcomeAccuracy'),
+      label: <Term hint={t('common.hint.outcomeAccuracy')}>{t('benchmarks.compare.outcomeAccuracy')}</Term>,
       metric: 'outcome_accuracy',
       cell: metrics.outcome_accuracy,
     },
@@ -130,7 +132,7 @@ function MetricDeltaTable({ comparison: { metrics } }: { comparison: RunComparis
       rankMetricKeys(metrics[name]).map((metric) => ({
         key: `${name}:${metric}`,
         measurement: measurementLabel(t, name),
-        label: metricLabel(metric),
+        label: <MetricTerm metric={metric} />,
         metric,
         cell: metrics[name][metric],
       })),
@@ -159,7 +161,7 @@ function MetricDeltaTable({ comparison: { metrics } }: { comparison: RunComparis
     },
     {
       key: 'n',
-      header: t('benchmarks.compare.sample'),
+      header: <Term hint={t('common.hint.sample')}>{t('benchmarks.compare.sample')}</Term>,
       numeric: true,
       render: (row) => format.formatNumber(row.cell.n),
     },
@@ -184,7 +186,7 @@ function GroupTable({ groups }: { groups: Group[] }) {
   const pages = useLocalPages(groups, 'groups');
   const chatDelta = (metric: string): Column<Group> => ({
     key: metric,
-    header: metricLabel(metric),
+    header: <MetricTerm metric={metric} />,
     numeric: true,
     render: (group) => <Delta metric={metric} value={group.metrics.chat[metric]?.delta ?? null} />,
   });
@@ -198,19 +200,19 @@ function GroupTable({ groups }: { groups: Group[] }) {
     },
     {
       key: 'regressed',
-      header: t('common.caseStatus.regressed'),
+      header: <Term hint={t('common.hint.regressed')}>{t('common.caseStatus.regressed')}</Term>,
       numeric: true,
       render: (group) => formatNumber(group.regressed),
     },
     {
       key: 'incomplete',
-      header: t('common.caseStatus.incomplete'),
+      header: <Term hint={t('common.hint.incomplete')}>{t('common.caseStatus.incomplete')}</Term>,
       numeric: true,
       render: (group) => formatNumber(group.incomplete),
     },
     {
       key: 'outcome',
-      header: t('benchmarks.compare.outcomeAccuracy'),
+      header: <Term hint={t('common.hint.outcomeAccuracy')}>{t('benchmarks.compare.outcomeAccuracy')}</Term>,
       numeric: true,
       render: (group) => <Delta metric="outcome_accuracy" value={group.metrics.outcome_accuracy.delta} />,
     },

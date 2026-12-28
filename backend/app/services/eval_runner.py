@@ -18,7 +18,7 @@ from app.core.config import settings
 from app.models.models import EvalResult, EvalRun, EvalRunCollection, EvalTarget, GoldenSet, GoldenSetCase
 from app.services.eval_compare import DEFAULT_MIN_COVERAGE, compare_runs, unmeasured
 from app.services.eval_metrics import rank_metrics, summarize_results, summarize_versions
-from app.services.projection import mark_benchmark_answers
+from app.services.projection import NONE_COLLECTION, mark_benchmark_answers
 from app.services.weave_client import (
     BENCHMARK_PURPOSE,
     DEFAULT_TIMEOUT_SECONDS,
@@ -53,7 +53,6 @@ MAX_CASE_RETRIES = 5
 MAX_CONSECUTIVE_UNAVAILABLE_CASES = 3
 NOTHING_MEASURED = 'nothing_measured'
 EVAL_LOCK_CLASS = 0x45564C
-NONE_COLLECTION = '__none__'
 
 transport: httpx.BaseTransport | None = None
 clock = time.time

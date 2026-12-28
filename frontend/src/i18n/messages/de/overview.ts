@@ -3,10 +3,6 @@ export const overview = {
   description: 'Qualität, Geschwindigkeit und Verbrauch der produktiven Antworten. Benchmark-Läufe zählen nicht mit.',
   refresh: 'Aktualisieren',
   asOf: 'Stand: {time}',
-  completeness: 'Vollständigkeit: {value}',
-  'completeness.unknown': 'unbekannt',
-  'completeness.unknownHint':
-    'Pulse kann nicht feststellen, ob alle Ereignisse angekommen sind. Die Zahlen können unvollständig sein.',
   'suppressed.chart':
     'Mit einer gröberen Auflösung oder einem längeren Zeitraum werden Werte sichtbar, sobald genug Antworten vorliegen.',
   noAnswers: 'Keine Antworten im Zeitraum',

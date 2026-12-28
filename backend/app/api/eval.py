@@ -123,7 +123,7 @@ def _invalid_baseline() -> JSONResponse:
     )
 
 
-def _run_not_found() -> JSONResponse:
+def run_not_found() -> JSONResponse:
     return error_response(404, 'run_not_found', 'Eval run not found')
 
 
@@ -232,7 +232,7 @@ def get_run(
 ):
     run = find_run(db, principal, run_id)
     if run is None:
-        return _run_not_found()
+        return run_not_found()
     return run_view(db, run)
 
 
@@ -244,7 +244,7 @@ def cancel_run(
 ):
     run = find_installation_run(db, principal, run_id)
     if run is None:
-        return _run_not_found()
+        return run_not_found()
     now = datetime.now(timezone.utc)
     cancelled = db.execute(
         update(EvalRun)
@@ -276,7 +276,7 @@ def compare_run(
 ):
     run = find_run(db, principal, run_id)
     if run is None:
-        return _run_not_found()
+        return run_not_found()
     baseline_id = baseline_id or run.baseline_id
     if baseline_id is None:
         return error_response(422, 'missing_baseline', 'baseline_id is required')

@@ -3,6 +3,7 @@
 import { useState, type ReactNode } from 'react';
 import { RotateCcw } from 'lucide-react';
 import { useI18n } from '@/i18n/provider';
+import { collectionLabel } from '@/lib/collections';
 import { RANGE_PRESETS, isDay, type FilterRange, type Filters } from '@/lib/filters';
 import { useSession } from '@/lib/session-context';
 import { Button } from './button';
@@ -13,22 +14,24 @@ export function SelectFilter({
   options,
   onChange,
   anyLabel,
+  labelFor = (option) => option,
 }: {
   label: string;
   value: string | null;
   options: readonly (string | { value: string; label: string })[];
   onChange: (value: string | null) => void;
   anyLabel?: string | null;
+  labelFor?: (option: string) => string;
 }) {
   const { t } = useI18n();
-  const items = options.map((option) => (typeof option === 'string' ? { value: option, label: option } : option));
+  const items = options.map((option) => (typeof option === 'string' ? { value: option, label: labelFor(option) } : option));
   const unlisted = value !== null && !items.some((item) => item.value === value);
   return (
     <label>
       {label}
       <select value={value ?? ''} onChange={(event) => onChange(event.target.value || null)}>
         {anyLabel !== null && <option value="">{anyLabel ?? t('common.all')}</option>}
-        {unlisted && <option value={value}>{value}</option>}
+        {unlisted && <option value={value}>{labelFor(value)}</option>}
         {items.map((item) => (
           <option key={item.value} value={item.value}>
             {item.label}
@@ -178,6 +181,7 @@ export function FilterBar({
         label={t('common.filters.collection')}
         value={filters.collection}
         options={me.allowed_collections}
+        labelFor={(value) => collectionLabel(value, t)}
         onChange={(collection) => onChange({ collection })}
       />
       {metadata && (

@@ -139,7 +139,7 @@ body :is(a, button, input, select, textarea):focus-visible { outline: 3px solid 
 .portal-header > div:first-child { min-width: 0; }
 .portal-eyebrow { font-size: 13px; font-weight: 500; color: var(--muted); margin-bottom: 10px; }
 .portal-header h1 { font-size: 30px; line-height: 1.2; font-weight: 600; max-width: 840px; overflow-wrap: anywhere; }
-.portal-description { margin-top: 14px; max-width: 680px; font-size: 15px; line-height: 1.65; color: var(--muted); }
+.portal-description { overflow-wrap: anywhere; margin-top: 14px; max-width: 680px; font-size: 15px; line-height: 1.65; color: var(--muted); }
 .portal-actions { display: flex; flex-wrap: wrap; max-width: 100%; flex-shrink: 0; }
 .portal-panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-card); min-width: 0; overflow: hidden; box-shadow: 0 1px 2px rgb(0 0 0 / 5%); }
 .portal-page > * + *:not(.fixed) { margin-top: var(--portal-gap); }
@@ -591,3 +591,7 @@ textarea.ui-control { min-height: 96px; padding: 10px 12px; }
 @media (max-width: 640px) {
   .pulse-filter-bar > label { flex-basis: 100%; max-width: none; }
 }
+.pulse-term { padding: 0; border: 0; background: none; color: inherit; font: inherit; letter-spacing: inherit; text-align: inherit; cursor: help; text-decoration: underline dotted; text-decoration-color: var(--muted); text-decoration-thickness: 1px; text-underline-offset: 4px; }
+.pulse-term:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
+.pulse-term-tip:not([data-open]) { display: none; }
+.pulse-term-tip { position: fixed; z-index: 50; inset: auto; margin: 0; width: max-content; max-width: min(300px, calc(100vw - 16px)); padding: 9px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); color: var(--ink); box-shadow: 0 8px 24px rgb(0 0 0 / 14%); font-size: 13px; font-weight: 400; line-height: 1.45; letter-spacing: normal; text-align: left; text-transform: none; white-space: normal; }

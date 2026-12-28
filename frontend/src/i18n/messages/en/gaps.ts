@@ -16,7 +16,7 @@ export const gaps: Record<keyof typeof de, string> = {
   'groups.completed': 'Completed',
   'groups.empty': 'No answers in this period',
   'groups.showAll': 'Show all knowledge spaces',
-  'groups.showAnswers': '{value} – {kind} in {collection}: show answers',
+  'groups.showAnswers': '{value} – {kind} ({collection}): show answers',
   'groups.noAnalytics':
     'Counts and trends by knowledge space need a token with access to analytics. The answers below are still complete.',
 
@@ -24,13 +24,13 @@ export const gaps: Record<keyof typeof de, string> = {
   'change.suppressed': 'comparison hidden',
 
   'trend.title': 'Trend',
-  'trend.titleCollection': 'Trend in {collection}',
+  'trend.titleCollection': 'Trend: {collection}',
   'trend.hint.day': 'Count per day',
   'trend.hint.week': 'Count per week',
   'trend.hint.month': 'Count per month',
 
   'answers.title': 'Answers to review',
-  'answers.titleCollection': 'Answers to review in {collection}',
+  'answers.titleCollection': 'Answers to review: {collection}',
   'answers.hint': 'Newest first, without benchmark answers',
   'answers.kind': 'Type of gap',
   'answers.time': 'Time',

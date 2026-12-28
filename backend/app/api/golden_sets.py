@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.api.events import error_response
 from app.core.auth import Principal, require_scope
 from app.core.db import get_db
-from app.models.models import EvalResult, EvalRun, EvalRunCollection, GoldenSet, GoldenSetCase
+from app.models.models import EvalReport, EvalResult, EvalRun, EvalRunCollection, GoldenSet, GoldenSetCase
 from app.services.access import utc_iso
 from app.services.eval_compare import INCONCLUSIVE
 from app.services.eval_metrics import DEFAULT_K_VALUES
@@ -295,6 +295,7 @@ def delete_golden_set(
     for statement in (
         dependent.values(baseline_id=None),
         delete(EvalResult).where(EvalResult.run_id.in_(run_ids)),
+        delete(EvalReport).where(EvalReport.run_id.in_(run_ids)),
         delete(EvalRunCollection).where(EvalRunCollection.run_id.in_(run_ids)),
         delete(EvalRun).where(EvalRun.golden_set_id == golden_set.id),
         delete(GoldenSetCase).where(GoldenSetCase.golden_set_id == golden_set.id),

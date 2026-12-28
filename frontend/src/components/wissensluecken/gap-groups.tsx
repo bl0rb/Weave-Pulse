@@ -5,10 +5,18 @@ import { TrendingDown, TrendingUp } from 'lucide-react';
 import { DataTable, type Column } from '@/components/ui/data-table';
 import { SuppressedValue } from '@/components/ui/kpi-card';
 import { EmptyState } from '@/components/ui/states';
+import { Term } from '@/components/ui/term';
+import type { MessageKey } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
+import { collectionLabel } from '@/lib/collections';
 import { GAP_KINDS, type GapChange, type GapKind, type GapRow } from './gap-data';
 
 const VISIBLE_CHANGE = 0.0005;
+const GAP_HINTS = {
+  no_context: 'common.hint.gapNoContext',
+  clarify: 'common.hint.gapClarify',
+  negative: 'common.hint.gapNegative',
+} as const satisfies Record<GapKind, MessageKey>;
 
 function Change({ change }: { change: GapChange }) {
   const { t, formatPercentagePoints } = useI18n();
@@ -44,7 +52,7 @@ export function GapGroups({
 
   const gapColumn = (kind: GapKind): Column<GapRow> => ({
     key: kind,
-    header: t(`gaps.kind.${kind}`),
+    header: <Term hint={t(GAP_HINTS[kind])}>{t(`gaps.kind.${kind}`)}</Term>,
     numeric: true,
     render: ({ collection, gaps }) => {
       const cell = gaps[kind];
@@ -57,7 +65,7 @@ export function GapGroups({
             aria-label={t('gaps.groups.showAnswers', {
               value: formatNumber(cell.count),
               kind: t(`gaps.kind.${kind}`),
-              collection,
+              collection: collectionLabel(collection, t),
             })}
           >
             {formatNumber(cell.count)}
@@ -92,7 +100,7 @@ export function GapGroups({
           header: t('gaps.groups.collection'),
           render: ({ collection }) => (
             <Link href={hrefFor(collection)} className="pulse-table-link">
-              {collection}
+              {collectionLabel(collection, t)}
             </Link>
           ),
         },

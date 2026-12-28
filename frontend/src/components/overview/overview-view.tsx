@@ -6,7 +6,6 @@ import { Button } from '@/components/ui/button';
 import { FilterBar, SelectFilter } from '@/components/ui/filter-bar';
 import { Page, Panel } from '@/components/ui/page';
 import { EmptyState, ErrorState, LoadingState, Notice } from '@/components/ui/states';
-import { hasMessage } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
 import { describeError } from '@/lib/describe-error';
 import { defaultGranularity } from '@/lib/filters';
@@ -24,18 +23,10 @@ import { useBotOptions } from './use-bot-options';
 
 function SummaryStatus({ summary }: { summary: AnalyticsSummary }) {
   const { t, formatDateTime } = useI18n();
-  const key = `overview.completeness.${summary.completeness}`;
-  const hintKey = `${key}Hint`;
   return (
-    <div className="portal-context-bar mb-0! gap-y-1!" role="status">
-      <span>
-        {t('overview.asOf', { time: formatDateTime(summary.as_of) })}
-      </span>
-      <p>
-        <strong>{t('overview.completeness', { value: hasMessage(key) ? t(key) : summary.completeness })}</strong>
-        {hasMessage(hintKey) && <span className="text-[var(--muted)]"> · {t(hintKey)}</span>}
-      </p>
-    </div>
+    <p className="text-[13px] text-[var(--muted)]" role="status">
+      {t('overview.asOf', { time: formatDateTime(summary.as_of) })}
+    </p>
   );
 }
 

@@ -5,9 +5,6 @@ export const overview: Record<keyof typeof de, string> = {
   description: 'Quality, speed and usage of production answers. Benchmark runs are not included.',
   refresh: 'Refresh',
   asOf: 'As of {time}',
-  completeness: 'Completeness: {value}',
-  'completeness.unknown': 'unknown',
-  'completeness.unknownHint': 'Pulse cannot tell whether all events have arrived. The figures may be incomplete.',
   'suppressed.chart':
     'Choose a coarser resolution or a longer period to see values once there are enough answers.',
   noAnswers: 'No answers in this period',

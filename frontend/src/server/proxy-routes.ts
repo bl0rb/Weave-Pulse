@@ -16,10 +16,10 @@ const ROUTES: Record<ProxiedMethod, RegExp[]> = {
     /^\/golden-sets$/,
     GOLDEN_SET,
     /^\/eval\/runs$/,
-    new RegExp(`^/eval/runs/${UUID}(?:/compare)?$`),
+    new RegExp(`^/eval/runs/${UUID}(?:/compare|/reports)?$`),
   ],
-  POST: [/^\/golden-sets$/, /^\/eval\/runs$/, new RegExp(`^/eval/runs/${UUID}/cancel$`)],
-  DELETE: [GOLDEN_SET],
+  POST: [/^\/golden-sets$/, /^\/eval\/runs$/, new RegExp(`^/eval/runs/${UUID}/(?:cancel|reports)$`)],
+  DELETE: [GOLDEN_SET, new RegExp(`^/eval/reports/${UUID}$`)],
 };
 
 export function isProxiedRoute(method: ProxiedMethod, path: string): boolean {

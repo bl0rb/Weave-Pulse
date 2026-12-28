@@ -229,13 +229,13 @@ describe('BenchmarksView', () => {
     show(<BenchmarksView />, { scopes: ['eval:run'] });
     await screen.findByText('Keine Läufe gefunden');
     expect(screen.getByRole('button', { name: 'Lauf starten' })).toBeTruthy();
-    expect(screen.queryByText('JSON hochladen')).toBeNull();
+    expect(screen.queryByText('Importieren')).toBeNull();
     expect(api.listGoldenSets).not.toHaveBeenCalled();
     cleanup();
     api.listRuns.mockClear();
     show(<BenchmarksView />, { scopes: ['quality:admin'] });
     await screen.findByText('Keine Fragensätze gefunden');
-    expect(screen.getByRole('button', { name: 'JSON hochladen' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Importieren' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Lauf starten' })).toBeNull();
     expect(api.listRuns).not.toHaveBeenCalled();
   });
@@ -322,13 +322,13 @@ describe('golden set upload', () => {
     const body = { name: 'support', version: 3, cases: [{ query_id: 'q', question: 'Frage?' }] };
     api.createGoldenSet.mockResolvedValue(body);
     show(<BenchmarksView />);
-    fireEvent.click(screen.getByRole('button', { name: 'JSON hochladen' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Importieren' }));
     choose('{"name":');
     await screen.findByText('Die Datei enthält kein gültiges JSON.');
-    expect(screen.getByRole('button', { name: 'Hochladen' })).toHaveProperty('disabled', true);
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Importieren' })).toHaveProperty('disabled', true);
     choose(JSON.stringify(body));
     await screen.findByText('support v3 mit einer Frage');
-    fireEvent.click(screen.getByRole('button', { name: 'Hochladen' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Importieren' }));
     await waitFor(() => expect(navigation.push).toHaveBeenCalledWith('/benchmarks/fragensaetze/support/3'));
     expect(api.createGoldenSet).toHaveBeenCalledWith(body);
   });
@@ -336,10 +336,10 @@ describe('golden set upload', () => {
   it('keeps the dialog open when the version exists with other content', async () => {
     api.createGoldenSet.mockRejectedValue(new PulseApiError(409, 'golden_set_conflict'));
     show(<BenchmarksView />);
-    fireEvent.click(screen.getByRole('button', { name: 'JSON hochladen' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Importieren' }));
     choose('{"name":"a","version":1,"cases":[{}]}');
     await screen.findByText('a v1 mit einer Frage');
-    fireEvent.click(screen.getByRole('button', { name: 'Hochladen' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Importieren' }));
     expect((await screen.findByRole('alert')).textContent).toContain('bereits mit anderem Inhalt');
     expect(navigation.push).not.toHaveBeenCalled();
   });

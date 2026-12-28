@@ -2,12 +2,13 @@
 
 import { StateBadge } from '@/components/ui/badge';
 import { Facts } from '@/components/ui/page';
+import { Term } from '@/components/ui/term';
 import { useI18n } from '@/i18n/provider';
-import type { RunComparison } from '@/lib/pulse-types';
+import type { ComparisonOverview } from '@/lib/pulse-types';
 import { CASE_STATUSES, comparisonReasons, type ComparisonReason } from './model';
 import { versionLabel } from './shared';
 
-export function ComparisonSummary({ comparison }: { comparison: RunComparison }) {
+export function ComparisonSummary({ comparison }: { comparison: ComparisonOverview }) {
   const { t, formatNumber, formatPercent } = useI18n();
   const { coverage, summary, result } = comparison;
   const reasons = comparisonReasons(comparison);
@@ -43,7 +44,7 @@ export function ComparisonSummary({ comparison }: { comparison: RunComparison })
           },
           {
             key: 'paired',
-            label: t('benchmarks.compare.paired'),
+            label: <Term hint={t('common.hint.pairedCases')}>{t('benchmarks.compare.paired')}</Term>,
             value: (
               <>
                 {t('benchmarks.compare.pairedValue', {
@@ -61,7 +62,7 @@ export function ComparisonSummary({ comparison }: { comparison: RunComparison })
           },
           ...CASE_STATUSES.map((status) => ({
             key: status,
-            label: t(`common.caseStatus.${status}`),
+            label: <Term hint={t(`common.hint.${status}`)}>{t(`common.caseStatus.${status}`)}</Term>,
             value: formatNumber(summary[status]),
           })),
         ]}

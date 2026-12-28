@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { Play, Trash2 } from 'lucide-react';
+import { Download, Play, Trash2 } from 'lucide-react';
 import { BackLink } from '@/components/back-link';
 import { ScopeGate } from '@/components/shell/view-gate';
 import { StateBadge } from '@/components/ui/badge';
@@ -14,9 +14,11 @@ import { Facts, Page, Panel } from '@/components/ui/page';
 import { ErrorState, LoadingState } from '@/components/ui/states';
 import { useI18n } from '@/i18n/provider';
 import { NO_VALUE } from '@/lib/format';
+import { downloadJson } from '@/lib/download';
 import { pulse } from '@/lib/pulse-browser';
 import type { GoldenCase } from '@/lib/pulse-types';
 import { useResource } from '@/lib/use-resource';
+import { goldenSetFile, goldenSetFileName } from './export';
 import { BENCHMARKS_PATH } from './model';
 import { StartRunDialog } from './start-run-dialog';
 import { useLocalPages } from './use-local-pages';
@@ -75,6 +77,15 @@ export function GoldenSetView({ name, version }: { name: string; version: number
       actions={
         <>
           <ScopeGate scope="quality:admin">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => set && downloadJson(goldenSetFileName(set), goldenSetFile(set))}
+              disabled={!set}
+            >
+              <Download size={16} aria-hidden="true" />
+              {t('benchmarks.set.export')}
+            </Button>
             <Button type="button" variant="outline" onClick={() => setDeleting(true)} disabled={!set}>
               <Trash2 size={16} aria-hidden="true" />
               {t('benchmarks.set.delete')}

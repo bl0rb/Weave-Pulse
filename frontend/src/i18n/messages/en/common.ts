@@ -18,7 +18,60 @@ export const common: Record<keyof typeof de, string> = {
   no: 'No',
   unknown: 'Unknown',
   empty: 'No entries',
+  noCollection: 'No knowledge space',
   reset: 'Reset filters',
+
+  'hint.recallFirst':
+    'Share of expected sources that are ranked first. A question with several expected sources cannot reach 100%.',
+  'hint.recall': 'Share of expected sources found among the first {k} hits. 100% means all were found.',
+  'hint.median': 'Half of the answers were faster, half were slower.',
+  'hint.p95': '95% of the answers were at least this fast. Reveals slow outliers.',
+  'hint.measuredCases': 'Questions for which search and chat were measured without an error.',
+  'hint.runCoverage': 'Share of the question set that was measured without an error.',
+  'hint.outcomeAccuracy':
+    'Share of questions where the bot reacted as expected, for example by answering or by reporting that no knowledge was found. Whether the answer is factually right is not checked.',
+  'hint.sample': 'Number of questions the value is based on.',
+  'hint.requests': 'All production requests in the period, including failed and cancelled ones.',
+  'hint.clarify': 'Share of completed answers in which the bot asked a question back.',
+  'hint.noContext': 'Share of completed answers for which Weave found no matching knowledge.',
+  'hint.positive': 'Share of ratings that say “Helpful”.',
+  'hint.feedbackCoverage':
+    'Share of ratable answers that were actually rated. With few ratings, the rating shares say little.',
+  'hint.ttft':
+    'Time until the first piece of the answer appears. Only measured for answers that are streamed.',
+  'hint.hit1One': 'Is the very first hit an expected source? 100% means yes, 0% means no.',
+  'hint.mrr':
+    'How high the first expected source ranks: first place gives 1, second 0.5, fourth 0.25, not found 0. Averaged over the questions with expected sources.',
+  'hint.mrrOne':
+    'How high the first expected source ranks: first place gives 1, second 0.5, fourth 0.25, not found 0.',
+  'hint.hit1': 'Share of questions with expected sources whose very first hit is one of them.',
+  'hint.comparableCases':
+    'Questions with expected sources for which every source found has a stable ID. Only they can count towards the ranking metrics; single values may rest on fewer questions, see n.',
+  'hint.minCoverage': 'At least this share of questions must be comparable. Below that, a comparison cannot pass.',
+  'hint.pairedCases':
+    'Questions that are the same in both runs and were measured. Only they count in the comparison. If there are fewer than required, the comparison cannot pass.',
+  'hint.regressed': 'Questions whose expected outcome or a ranking metric is worse than in the baseline run.',
+  'hint.incomplete': 'Questions for which a required measurement is missing in one of the runs.',
+  'hint.improved': 'Questions where at least one value is better and none is worse than in the baseline run.',
+  'hint.unchanged': 'Questions whose outcome and ranking metrics stayed the same.',
+  'hint.citation':
+    'Share of answered questions whose answer cites at least one source. Answers without sources or without citation information are left out.',
+  'hint.latency': 'Time from the question to the complete answer.',
+  'hint.searchLatency': 'Time taken by the search alone.',
+  'hint.quantiles': 'P50: half were faster. P95: 95% were at least this fast.',
+  'hint.tokens':
+    'Usage of the language model. Input: everything sent to the model. Output: everything it generated, including intermediate steps such as rephrasing the question.',
+  'hint.inputTokens':
+    'Everything sent to the language model: question, instructions and sources, including intermediate steps.',
+  'hint.outputTokens':
+    'Everything the language model generated, including intermediate steps such as rephrasing the question.',
+  'hint.gapNoContext':
+    'Completed answers for which Weave found no matching knowledge. Below: share and change from the previous period.',
+  'hint.gapClarify':
+    'Completed answers in which the bot asked a question back. Below: share and change from the previous period.',
+  'hint.gapNegative':
+    'Ratings that say “Wrong” or “Outdated”. Below: share of all ratings and change from the previous period.',
+  'hint.citedSources': 'Number of the sources found that are cited in the answer.',
 
   'kpi.sample': 'n = {n}',
   'kpi.noData': 'No data in this period',
@@ -135,6 +188,8 @@ export const common: Record<keyof typeof de, string> = {
     'This metadata key has too many different values for a breakdown. Please group differently; single values can be entered in the filter above.',
   'error.group_by_conflict':
     'Grouping by knowledge space is not possible while a knowledge space is set in the filter.',
+  'error.report_not_found': 'This report link is no longer active.',
+  'error.too_many_reports': 'This run already has 20 active links. Please revoke one first.',
   'error.run_not_found': 'This run was not found.',
   'error.run_finished': 'This run has already finished.',
   'error.run_not_completed': 'Both runs must be completed.',

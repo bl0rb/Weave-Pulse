@@ -13,8 +13,8 @@ import type { ComparedCase, SourceChange, VersionChange } from '@/lib/pulse-type
 import {
   CASE_STATUSES,
   matchesCaseFilter,
-  MEASUREMENTS,
   metricLabel,
+  MEASUREMENTS,
   sortComparedCases,
   sourceRows,
   type SourceRow,

@@ -7,6 +7,7 @@ import { FilterBar } from '@/components/ui/filter-bar';
 import { Page, Panel } from '@/components/ui/page';
 import { EmptyState, Notice } from '@/components/ui/states';
 import { useI18n } from '@/i18n/provider';
+import { collectionLabel } from '@/lib/collections';
 import { previousDays, writeFilters } from '@/lib/filters';
 import { pulse } from '@/lib/pulse-browser';
 import type { AnswerListQuery } from '@/lib/pulse-types';
@@ -71,10 +72,11 @@ export function GapsView() {
     params.set(GAP_PARAM, targetKind);
     return `${pathname}?${params}#${ANSWERS_ID}`;
   };
-  const answersTitle = collection
-    ? t('gaps.answers.titleCollection', { collection })
+  const label = collection && collectionLabel(collection, t);
+  const answersTitle = label
+    ? t('gaps.answers.titleCollection', { collection: label })
     : t('gaps.answers.title');
-  const trendTitle = collection ? t('gaps.trend.titleCollection', { collection }) : t('gaps.trend.title');
+  const trendTitle = label ? t('gaps.trend.titleCollection', { collection: label }) : t('gaps.trend.title');
 
   return (
     <Page title={t('gaps.title')} description={t('gaps.description')}>

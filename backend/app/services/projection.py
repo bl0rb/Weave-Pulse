@@ -35,6 +35,7 @@ TERMINAL_STATUS = {
     'weave.answer.failed': 'failed',
     'weave.answer.cancelled': 'cancelled',
 }
+NONE_COLLECTION = '__none__'
 ANSWER_CONTENT_KINDS = ('question', 'answer', 'passages')
 FEEDBACK_PENDING = 'pending'
 FEEDBACK_ATTACHED = 'attached'
@@ -160,6 +161,7 @@ def _project_terminal(
     data = envelope['data']
     retrieval = data.get('retrieval') or {}
     sources = data.get('sources') or []
+    collection_scope = list(envelope['collection_scope']) or [NONE_COLLECTION]
     answer = Answer(
         tenant_id=inbox.tenant_id,
         installation_id=inbox.installation_id,
@@ -176,7 +178,7 @@ def _project_terminal(
         is_benchmark=envelope['purpose'] == 'benchmark'
         or _is_benchmark_answer(db, inbox.tenant_id, inbox.installation_id, inbox.answer_id),
         trace_id=envelope.get('trace_id'),
-        collection_scope=list(envelope['collection_scope']),
+        collection_scope=collection_scope,
         channel=data['channel'],
         bot_id=data['bot_id'],
         bot_version=data.get('bot_version'),
@@ -200,7 +202,7 @@ def _project_terminal(
         content_erased_at=_content_erased_at(db, inbox, now),
         updated_at=now,
     )
-    answer.collections = [AnswerCollection(collection=name) for name in envelope['collection_scope']]
+    answer.collections = [AnswerCollection(collection=name) for name in collection_scope]
     answer.sources = [
         AnswerSource(
             tenant_id=inbox.tenant_id,

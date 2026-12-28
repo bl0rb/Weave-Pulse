@@ -413,6 +413,40 @@ export interface RunDetail extends RunSummary {
   results: RunCaseResult[];
 }
 
+export interface ReportLink {
+  id: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface ReportCase {
+  query_id: string;
+  question: string;
+  expected_outcome: string | null;
+  status: string | null;
+  outcome: string | null;
+  outcome_matched: boolean | null;
+  metrics: Partial<Record<'chat' | 'search', Record<string, number>>>;
+  chat_latency_ms: number | null;
+  comparison: string | null;
+}
+
+export type ComparisonOverview = Pick<RunComparison, 'result' | 'coverage' | 'summary' | 'version_changes'>;
+
+export interface RunReport {
+  golden_set: string;
+  version: number;
+  bot_id: string;
+  created_at: string;
+  finished_at: string | null;
+  expires_at: string;
+  result: string | null;
+  metrics: RunMetrics;
+  versions: Record<string, (string | number | boolean)[]>;
+  comparison: ComparisonOverview | null;
+  cases: ReportCase[];
+}
+
 export interface RunAccepted {
   run_id: string;
   status: string;

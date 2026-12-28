@@ -17,8 +17,10 @@ function contentSecurityPolicy(nonce: string): string {
   ].join('; ');
 }
 
+const PUBLIC_PATHS = new Set(['/login', '/report', '/icon.svg', '/apple-icon.png']);
+
 function isPublicPath(pathname: string): boolean {
-  return pathname === '/login' || pathname.startsWith('/api/') || pathname === '/icon.svg' || pathname === '/apple-icon.png';
+  return PUBLIC_PATHS.has(pathname) || pathname.startsWith('/api/');
 }
 
 function route(request: NextRequest, requestHeaders: Headers): NextResponse {

@@ -6,11 +6,12 @@ import { CursorPagination, DataTable, type Column } from '@/components/ui/data-t
 import { SelectFilter } from '@/components/ui/filter-bar';
 import { Panel } from '@/components/ui/page';
 import { EmptyState } from '@/components/ui/states';
+import { Term } from '@/components/ui/term';
 import { useI18n } from '@/i18n/provider';
 import { NO_VALUE } from '@/lib/format';
 import type { RunCaseResult } from '@/lib/pulse-types';
 import { CaseDialog } from './case-dialog';
-import { caseErrorText, formatScore } from './shared';
+import { MetricTerm, caseErrorText, formatScore } from './shared';
 import { useLocalPages } from './use-local-pages';
 
 const FILTERS = ['error', 'mismatch'] as const;
@@ -30,9 +31,10 @@ export function RunResults({ results, installationId }: { results: RunCaseResult
   const opened = results.find((result) => result.query_id === openCase);
   const chatScore = (key: string): Column<RunCaseResult> => ({
     key,
-    header: key === 'mrr' ? 'MRR' : 'Hit@1',
+    header: <MetricTerm metric={key} perQuestion />,
     numeric: true,
-    render: (result) => formatScore(format, key, result.metrics?.chat?.[key] as number | undefined),
+    render: ({ metrics }) =>
+      formatScore(format, key, metrics?.chat?.comparable ? (metrics.chat[key] as number | undefined) : undefined),
   });
 
   const columns: Column<RunCaseResult>[] = [
@@ -72,7 +74,7 @@ export function RunResults({ results, installationId }: { results: RunCaseResult
     chatScore('mrr'),
     {
       key: 'latency',
-      header: t('benchmarks.results.latency'),
+      header: <Term hint={t('common.hint.latency')}>{t('benchmarks.results.latency')}</Term>,
       numeric: true,
       render: (result) => format.formatDuration(result.chat_latency_ms),
     },

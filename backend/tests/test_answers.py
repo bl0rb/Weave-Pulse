@@ -221,6 +221,24 @@ def test_unauthorized_collections_are_invisible_in_list_and_detail(writer_token)
     assert list_ids(other_tenant) == []
 
 
+def test_answers_without_a_collection_need_the_none_right(writer_token):
+    attributed, unattributed = new_uuid(), new_uuid()
+    ingest(
+        writer_token,
+        completed_event(answer_id=attributed, occurred_at='2026-12-01T10:00:00Z'),
+        completed_event(answer_id=unattributed, occurred_at='2026-12-02T10:00:00Z', collection_scope=()),
+    )
+    allowed = reader(allowed_collections=('service', '__none__'))
+    assert list_ids(allowed) == [unattributed, attributed]
+    assert list_ids(allowed, collection='__none__') == [unattributed]
+    assert get(allowed, f'/v1/answers/{unattributed}').json()['collection_scope'] == ['__none__']
+
+    denied = reader(allowed_collections=('service',))
+    assert list_ids(denied) == [attributed]
+    assert list_ids(denied, collection='__none__') == []
+    assert get(denied, f'/v1/answers/{unattributed}').status_code == 404
+
+
 def test_list_rejects_bad_requests():
     token = reader()
     response = get(token, '/v1/answers', cursor='not-a-cursor')

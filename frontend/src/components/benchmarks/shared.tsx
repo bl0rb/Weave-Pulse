@@ -6,6 +6,7 @@ import { ScopeGate, ViewGate } from '@/components/shell/view-gate';
 import { StateBadge } from '@/components/ui/badge';
 import { Page, Panel } from '@/components/ui/page';
 import { EmptyState } from '@/components/ui/states';
+import { Term } from '@/components/ui/term';
 import { hasMessage } from '@/i18n/messages';
 import { useI18n, type Translate } from '@/i18n/provider';
 import type { Formatters } from '@/lib/format';
@@ -32,6 +33,19 @@ export function caseErrorText(t: Translate, error: string | null): string {
       return call ? `${measurementLabel(t, call)}: ${text}` : text;
     })
     .join('; ');
+}
+
+export function metricHint(t: Translate, key: string, perQuestion = false): string {
+  if (key === 'hit@1') return t(perQuestion ? 'common.hint.hit1One' : 'common.hint.hit1');
+  if (key === 'mrr') return t(perQuestion ? 'common.hint.mrrOne' : 'common.hint.mrr');
+  if (key === 'outcome_accuracy') return t('common.hint.outcomeAccuracy');
+  const k = Number(key.slice('recall@'.length));
+  return k === 1 ? t('common.hint.recallFirst') : t('common.hint.recall', { k });
+}
+
+export function MetricTerm({ metric, perQuestion }: { metric: string; perQuestion?: boolean }) {
+  const { t } = useI18n();
+  return <Term hint={metricHint(t, metric, perQuestion)}>{metricLabel(metric)}</Term>;
 }
 
 export function formatScore(format: Formatters, key: string, value: number | null | undefined): string {
@@ -64,7 +78,9 @@ export function ScoreList({ metrics }: { metrics: Record<string, unknown> }) {
     <span className="flex flex-wrap gap-x-4 gap-y-1">
       {rankMetricKeys(metrics).map((key) => (
         <span key={key} className="whitespace-nowrap">
-          <span className="text-[var(--muted)]">{metricLabel(key)}</span>{' '}
+          <span className="text-[var(--muted)]">
+            <MetricTerm metric={key} perQuestion />
+          </span>{' '}
           <strong>{formatScore(format, key, metrics[key] as number)}</strong>
         </span>
       ))}

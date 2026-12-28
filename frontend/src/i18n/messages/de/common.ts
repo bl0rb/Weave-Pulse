@@ -16,7 +16,65 @@ export const common = {
   no: 'Nein',
   unknown: 'Unbekannt',
   empty: 'Keine Einträge',
+  noCollection: 'Ohne Wissensbereich',
   reset: 'Filter zurücksetzen',
+
+  'hint.recallFirst':
+    'Anteil der erwarteten Quellen, die auf Platz 1 stehen. Hat eine Frage mehrere erwartete Quellen, sind keine 100 % möglich.',
+  'hint.recall':
+    'Anteil der erwarteten Quellen, die unter den ersten {k} Treffern sind. 100 % heißt: alle gefunden.',
+  'hint.median': 'Die Hälfte der Antworten war schneller, die andere Hälfte langsamer.',
+  'hint.p95': '95 % der Antworten kamen mindestens so schnell. Macht langsame Ausreißer sichtbar.',
+  'hint.measuredCases': 'Fragen, bei denen Suche und Chat ohne Fehler gemessen wurden.',
+  'hint.runCoverage': 'Anteil der Fragen des Fragensatzes, die ohne Fehler gemessen wurden.',
+  'hint.outcomeAccuracy':
+    'Anteil der Fragen, bei denen der Bot wie erwartet reagiert hat, zum Beispiel mit einer Antwort oder mit „Kein Wissen gefunden“. Ob die Antwort inhaltlich stimmt, wird nicht geprüft.',
+  'hint.sample': 'Anzahl der Fragen, aus denen der Wert berechnet ist.',
+  'hint.requests': 'Alle produktiven Anfragen im Zeitraum, auch fehlgeschlagene und abgebrochene.',
+  'hint.clarify': 'Anteil der abgeschlossenen Antworten, bei denen der Bot zurückgefragt hat.',
+  'hint.noContext': 'Anteil der abgeschlossenen Antworten, für die Weave kein passendes Wissen gefunden hat.',
+  'hint.positive': 'Anteil der Bewertungen, die „Hilfreich“ lauten.',
+  'hint.feedbackCoverage':
+    'Anteil der bewertbaren Antworten, die tatsächlich bewertet wurden. Bei wenigen Bewertungen sind die Bewertungsquoten wenig aussagekräftig.',
+  'hint.ttft':
+    'Zeit, bis das erste Stück der Antwort erscheint. Wird nur bei Antworten gemessen, die schrittweise ausgegeben werden.',
+  'hint.hit1One': 'Ist gleich der erste Treffer eine erwartete Quelle? 100 % heißt ja, 0 % heißt nein.',
+  'hint.mrr':
+    'Wie weit oben die erste erwartete Quelle steht: Platz 1 ergibt 1, Platz 2 ergibt 0,5, Platz 4 ergibt 0,25, nicht gefunden 0. Gemittelt über die Fragen mit erwarteten Quellen.',
+  'hint.mrrOne':
+    'Wie weit oben die erste erwartete Quelle steht: Platz 1 ergibt 1, Platz 2 ergibt 0,5, Platz 4 ergibt 0,25, nicht gefunden 0.',
+  'hint.hit1':
+    'Anteil der Fragen mit erwarteten Quellen, bei denen gleich der erste Treffer eine davon ist.',
+  'hint.comparableCases':
+    'Fragen mit erwarteten Quellen, bei denen jede gefundene Quelle eine feste ID hat. Nur sie können in die Rangkennzahlen einfließen; einzelne Werte beruhen teils auf weniger Fragen, siehe n.',
+  'hint.minCoverage':
+    'So viele Fragen müssen sich mindestens vergleichen lassen. Sind es weniger, kann der Vergleich nicht bestanden werden.',
+  'hint.pairedCases':
+    'Fragen, die in beiden Läufen gleich sind und gemessen wurden. Nur sie zählen im Vergleich. Sind es weniger als gefordert, kann der Vergleich nicht bestanden werden.',
+  'hint.regressed':
+    'Fragen, bei denen das erwartete Ergebnis oder eine Rangkennzahl schlechter ist als im Vergleichslauf.',
+  'hint.incomplete': 'Fragen, bei denen in einem der Läufe eine nötige Messung fehlt.',
+  'hint.improved':
+    'Fragen, bei denen mindestens ein Wert besser und keiner schlechter ist als im Vergleichslauf.',
+  'hint.unchanged': 'Fragen, bei denen Ergebnis und Rangkennzahlen gleich geblieben sind.',
+  'hint.citation':
+    'Anteil der beantworteten Fragen, in deren Antwort mindestens eine Quelle zitiert ist. Antworten ohne Quellen oder ohne Angabe zu Zitaten zählen nicht mit.',
+  'hint.latency': 'Zeit von der Frage bis zur vollständigen Antwort.',
+  'hint.searchLatency': 'Zeit, die die reine Suche gebraucht hat.',
+  'hint.quantiles': 'P50: die Hälfte war schneller. P95: 95 % waren mindestens so schnell.',
+  'hint.tokens':
+    'Verbrauch des Sprachmodells. Eingabe: alles, was an das Modell ging. Ausgabe: alles, was es erzeugt hat, auch Zwischenschritte wie das Umformulieren der Frage.',
+  'hint.inputTokens':
+    'Alles, was an das Sprachmodell ging: Frage, Anweisungen und Quellen, auch für Zwischenschritte.',
+  'hint.outputTokens':
+    'Alles, was das Sprachmodell erzeugt hat, auch Zwischenschritte wie das Umformulieren der Frage.',
+  'hint.gapNoContext':
+    'Abgeschlossene Antworten, für die Weave kein passendes Wissen gefunden hat. Darunter: Anteil und Änderung zum Zeitraum davor.',
+  'hint.gapClarify':
+    'Abgeschlossene Antworten, bei denen der Bot zurückgefragt hat. Darunter: Anteil und Änderung zum Zeitraum davor.',
+  'hint.gapNegative':
+    'Bewertungen mit „Falsch“ oder „Veraltet“. Darunter: Anteil an allen Bewertungen und Änderung zum Zeitraum davor.',
+  'hint.citedSources': 'So viele der gefundenen Quellen sind in der Antwort zitiert.',
 
   'kpi.sample': 'n = {n}',
   'kpi.noData': 'Keine Daten im Zeitraum',
@@ -133,6 +191,8 @@ export const common = {
     'Dieses Metadatum hat zu viele verschiedene Werte für eine Aufschlüsselung. Bitte anders gruppieren; einzelne Werte lassen sich oben im Filter eingeben.',
   'error.group_by_conflict':
     'Nach Wissensbereich lässt sich nicht gruppieren, solange ein Wissensbereich im Filter steht.',
+  'error.report_not_found': 'Dieser Report-Link ist nicht mehr aktiv.',
+  'error.too_many_reports': 'Für diesen Lauf gibt es schon 20 aktive Links. Bitte zuerst einen sperren.',
   'error.run_not_found': 'Dieser Lauf wurde nicht gefunden.',
   'error.run_finished': 'Dieser Lauf ist bereits beendet.',
   'error.run_not_completed': 'Beide Läufe müssen abgeschlossen sein.',

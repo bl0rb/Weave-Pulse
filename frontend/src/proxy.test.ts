@@ -19,7 +19,9 @@ it('lets signed-in visitors, the login page and the API routes through', () => {
   const pass = (response: Response) => expect(response.headers.get('location')).toBeNull();
   pass(visit('http://localhost:3090/antworten', { cookie: 'pulse_session=x' }));
   pass(visit('http://localhost:3090/login'));
+  pass(visit('http://localhost:3090/report'));
   pass(visit('http://localhost:3090/api/session'));
+  expect(visit('http://localhost:3090/report/x').headers.get('location')).toContain('/login');
   expect(visit('https://pulse.example/', { cookie: 'pulse_session=x', 'x-forwarded-proto': 'https' }).status).toBe(307);
   pass(visit('https://pulse.example/', { cookie: '__Host-pulse_session=x', 'x-forwarded-proto': 'https' }));
 });

@@ -35,6 +35,7 @@ from tests.conftest import (
     stored_records,
 )
 from tests.test_analytics import completed_event
+from tests.test_migrations import assert_unattributed_answers_are_backfilled
 from tests.test_otlp_api import ORDERED_FIXTURES
 
 pytestmark = pytest.mark.postgres
@@ -44,7 +45,7 @@ TABLES = {
     'api_tokens', 'event_inbox', 'processing_jobs', 'answers', 'answer_collections', 'answer_metadata',
     'answer_sources',
     'answer_content', 'feedback_history', 'answer_checks', 'golden_sets', 'golden_set_cases', 'eval_runs',
-    'eval_results', 'eval_run_collections', 'eval_targets', 'erasure_markers',
+    'eval_results', 'eval_run_collections', 'eval_reports', 'eval_targets', 'erasure_markers',
 }
 
 
@@ -105,6 +106,19 @@ def test_migrations_up_and_down_match_models(postgres_url):
         assert set(inspect(engine).get_table_names()) <= {'alembic_version'}
         command.upgrade(cfg, 'head')
         assert TABLES <= set(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+
+
+def test_answers_without_a_collection_are_attributed_to_none_on_postgres(postgres_url):
+    cfg = _alembic_config()
+    command.upgrade(cfg, '0003_answer_metadata')
+    engine = create_engine(postgres_url)
+    try:
+        assert_unattributed_answers_are_backfilled(
+            engine, Base.metadata.tables['answers'], Base.metadata.tables['answer_collections'],
+            lambda: command.upgrade(cfg, 'head'),
+        )
     finally:
         engine.dispose()
 

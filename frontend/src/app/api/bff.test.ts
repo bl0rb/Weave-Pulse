@@ -4,11 +4,13 @@ import { fileURLToPath } from 'node:url';
 import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DELETE as relayDelete, GET as relayGet, POST as relayPost } from '@/app/api/pulse/[...path]/route';
+import { POST as openReport } from '@/app/api/report/route';
 import { DELETE as logout, GET as session, POST as login } from '@/app/api/session/route';
 import { openSession, sealSession } from '@/server/session-cookie';
 import { SESSION_SECRET, TOKEN, jsonResponse, makeMe } from '@/test-stubs/fixtures';
 
 const RUN_ID = '3f2b8c1e-5d4a-4c6b-9e7f-1a2b3c4d5e6f';
+const REPORT_TOKEN = 'report_0123456789abcdefghijklmnop';
 const LOCAL = 'http://localhost:3090';
 const upstream = vi.fn<typeof fetch>();
 
@@ -311,12 +313,36 @@ describe('relay', () => {
   });
 });
 
+describe('public report', () => {
+  it('reads a report with the link token only', async () => {
+    upstream.mockResolvedValue(jsonResponse({ golden_set: 'support' }));
+    const response = await openReport(call('POST', '/api/report', { body: { token: REPORT_TOKEN } }));
+    expect(await response.json()).toEqual({ golden_set: 'support' });
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    const [url, init] = upstream.mock.calls[0];
+    expect(url).toBe('http://pulse-api:8000/v1/report');
+    expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${REPORT_TOKEN}`);
+  });
+
+  it('never forwards anything but a report token', async () => {
+    const open = (token: unknown) =>
+      openReport(call('POST', '/api/report', { body: { token }, signedIn: false }));
+    for (const token of [TOKEN, '', 'report_', 'report_0123456789 abcdefghijkl', 7, undefined]) {
+      expect((await open(token)).status).toBe(404);
+    }
+    expect(upstream).not.toHaveBeenCalled();
+    upstream.mockResolvedValue(jsonResponse({ code: 'report_not_found', detail: 'x' }, 404));
+    expect((await open(REPORT_TOKEN)).status).toBe(404);
+  });
+});
+
 describe('cross-site protection', () => {
   const MUTATIONS: Record<string, (headers: Record<string, string>) => Promise<Response>> = {
     'POST session': (headers) => login(call('POST', '/api/session', { body: { token: TOKEN }, headers })),
     'DELETE session': (headers) => logout(call('DELETE', '/api/session', { headers })),
     'POST pulse/[...path]': (headers) =>
       relayPost(call('POST', `/api/pulse/eval/runs/${RUN_ID}/cancel`, { headers })),
+    'POST report': (headers) => openReport(call('POST', '/api/report', { body: { token: REPORT_TOKEN }, headers })),
     'DELETE pulse/[...path]': (headers) =>
       relayDelete(call('DELETE', '/api/pulse/golden-sets/support/2', { headers })),
   };

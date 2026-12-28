@@ -17,6 +17,7 @@ import { PagedTable } from './ui/data-table';
 import { Dialog } from './ui/dialog';
 import { FilterBar } from './ui/filter-bar';
 import { KpiCard } from './ui/kpi-card';
+import { Term } from './ui/term';
 
 vi.mock('next/navigation', () => ({
   usePathname: () => '/antworten/abc',
@@ -79,6 +80,41 @@ describe('KpiCard', () => {
     expect(screen.getByText('Keine Daten im Zeitraum')).toBeTruthy();
     expect(screen.getByText('Ausgeblendet')).toBeTruthy();
     expect(screen.getByText('Schutz kleiner Gruppen (unter 7)')).toBeTruthy();
+  });
+});
+
+describe('Term', () => {
+  it('shows its description on hover and focus and closes it with Escape', () => {
+    const opened = vi.fn();
+    const closed = vi.fn();
+    Object.assign(HTMLElement.prototype, { showPopover: opened, hidePopover: closed });
+    render(<Term hint="Erster Treffer passt">Hit@1</Term>);
+    const term = screen.getByRole('button', { name: 'Hit@1' });
+    expect(document.getElementById(term.getAttribute('aria-describedby') ?? '')?.textContent).toBe('Erster Treffer passt');
+    fireEvent.pointerEnter(term, { pointerType: 'mouse' });
+    expect(opened).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(closed).toHaveBeenCalledTimes(1);
+    fireEvent.focus(term);
+    expect(opened).toHaveBeenCalledTimes(2);
+    fireEvent.blur(term);
+    expect(closed).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(term);
+    fireEvent.pointerDown(term);
+    expect(closed).toHaveBeenCalledTimes(2);
+    fireEvent.pointerDown(document.body);
+    expect(closed).toHaveBeenCalledTimes(3);
+
+    act(() => term.focus());
+    fireEvent.scroll(window);
+    expect(closed).toHaveBeenCalledTimes(3);
+    act(() => term.blur());
+    fireEvent.pointerEnter(term, { pointerType: 'mouse' });
+    fireEvent.scroll(window);
+    expect(closed).toHaveBeenCalledTimes(5);
+    Reflect.deleteProperty(HTMLElement.prototype, 'showPopover');
+    Reflect.deleteProperty(HTMLElement.prototype, 'hidePopover');
   });
 });
 

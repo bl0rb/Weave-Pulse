@@ -3,6 +3,7 @@
 import type { ReactNode } from 'react';
 import { SuppressedValue } from '@/components/ui/kpi-card';
 import { Skeleton } from '@/components/ui/states';
+import { Term } from '@/components/ui/term';
 import { useI18n } from '@/i18n/provider';
 import { NO_VALUE } from '@/lib/format';
 import { useSession } from '@/lib/session-context';
@@ -31,12 +32,14 @@ export interface MetricFigure {
 
 export function MetricCard({
   label,
+  hint,
   figures,
   format,
   basis,
   className,
 }: {
   label: string;
+  hint: string;
   figures: readonly MetricFigure[] | null;
   format: FormatMetric;
   basis: ReactNode;
@@ -56,7 +59,9 @@ export function MetricCard({
       aria-label={label}
       aria-busy={figures === null || undefined}
     >
-      <span className="portal-tile-label">{label}</span>
+      <span className="portal-tile-label">
+        <Term hint={hint}>{label}</Term>
+      </span>
       {shown ? (
         <>
           <span className="flex flex-wrap gap-x-6">

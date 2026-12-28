@@ -185,7 +185,8 @@ describe('OverviewView', () => {
     expect(await card('Antwortzeit')).toMatch(/1,5 s.*P50.*4,8 s.*P95/);
     expect(await card('Zeit bis zum ersten Token')).toMatch(/420 ms.*900 ms/);
     expect(await card('Token')).toMatch(/1\.234\.567.*98\.765/);
-    expect(screen.getByText(/Vollständigkeit: unbekannt/)).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toMatch(/^Stand: /);
+    expect(screen.queryByText(/Vollständigkeit/)).toBeNull();
     expect(screen.getByText(/Stand:/)).toBeTruthy();
   });
 

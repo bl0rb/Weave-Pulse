@@ -10,7 +10,9 @@ import { ScopeGate } from '@/components/shell/view-gate';
 import { Badge, StateBadge } from '@/components/ui/badge';
 import { Facts, Page, Panel } from '@/components/ui/page';
 import { EmptyState, ErrorState, LoadingState, Notice } from '@/components/ui/states';
+import { Term } from '@/components/ui/term';
 import { useI18n } from '@/i18n/provider';
+import { collectionLabels } from '@/lib/collections';
 import { NO_VALUE } from '@/lib/format';
 import { pulse } from '@/lib/pulse-browser';
 import { PulseApiError } from '@/lib/pulse-error';
@@ -77,7 +79,7 @@ function ResultPanel({ answer }: { answer: AnswerDetail }) {
           {
             key: 'collections',
             label: t('answers.result.collections'),
-            value: answer.collection_scope.join(', ') || NO_VALUE,
+            value: collectionLabels(answer.collection_scope, t) || NO_VALUE,
           },
         ]}
       />
@@ -92,10 +94,10 @@ function UsagePanel({ answer }: { answer: AnswerDetail }) {
     <Panel title={t('answers.usage.title')}>
       <Facts
         items={[
-          { key: 'duration', label: t('answers.usage.duration'), value: formatDuration(answer.duration_ms) },
-          { key: 'ttft', label: t('answers.usage.ttft'), value: formatDuration(answer.ttft_ms) },
-          { key: 'input', label: t('answers.usage.input'), value: formatNumber(input) },
-          { key: 'output', label: t('answers.usage.output'), value: formatNumber(output) },
+          { key: 'duration', label: <Term hint={t('common.hint.latency')}>{t('answers.usage.duration')}</Term>, value: formatDuration(answer.duration_ms) },
+          { key: 'ttft', label: <Term hint={t('common.hint.ttft')}>{t('answers.usage.ttft')}</Term>, value: formatDuration(answer.ttft_ms) },
+          { key: 'input', label: <Term hint={t('common.hint.inputTokens')}>{t('answers.usage.input')}</Term>, value: formatNumber(input) },
+          { key: 'output', label: <Term hint={t('common.hint.outputTokens')}>{t('answers.usage.output')}</Term>, value: formatNumber(output) },
           {
             key: 'total',
             label: t('answers.usage.total'),

@@ -9,6 +9,7 @@ import { PagedTable } from '@/components/ui/data-table';
 import { EmptyState } from '@/components/ui/states';
 import { hasMessage } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
+import { collectionLabels } from '@/lib/collections';
 import type { AnswerSummary } from '@/lib/pulse-types';
 import type { CursorPages } from '@/lib/use-cursor-pages';
 
@@ -61,7 +62,7 @@ export function GapAnswers({ caption, pages }: { caption: string; pages: CursorP
         {
           key: 'collections',
           header: t('gaps.answers.collections'),
-          render: (answer) => answer.collection_scope.join(', '),
+          render: (answer) => collectionLabels(answer.collection_scope, t),
         },
         {
           key: 'outcome',

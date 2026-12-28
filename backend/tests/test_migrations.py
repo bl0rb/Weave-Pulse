@@ -89,3 +89,41 @@ def test_answer_metadata_is_backfilled_from_stored_sources(tmp_path, monkeypatch
         }
     finally:
         engine.dispose()
+
+
+def test_answers_without_a_collection_are_attributed_to_none(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "unattributed.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    cfg = Config()
+    cfg.set_main_option('script_location', str(BACKEND_DIR / 'alembic'))
+    command.upgrade(cfg, '0003_answer_metadata')
+    engine = create_engine(db_url)
+    answers, collections = Base.metadata.tables['answers'], Base.metadata.tables['answer_collections']
+    try:
+        assert_unattributed_answers_are_backfilled(engine, answers, collections, lambda: command.upgrade(cfg, 'head'))
+    finally:
+        engine.dispose()
+
+
+def test_unattributed_answers_migration_renders_as_sql(monkeypatch, capsys):
+    monkeypatch.setattr(settings, 'database_url', 'postgresql+psycopg://x:x@localhost/x')
+    cfg = Config()
+    cfg.set_main_option('script_location', str(BACKEND_DIR / 'alembic'))
+    command.upgrade(cfg, '0003_answer_metadata:0004_unattributed_answers', sql=True)
+    assert "SET collection_scope = '[\"__none__\"]'" in capsys.readouterr().out
+
+
+def assert_unattributed_answers_are_backfilled(engine, answers, collections, upgrade):
+    scopes = {uuid.uuid4(): scope for scope in ([], [], ['service'], ['service', '__none__'])}
+    with engine.begin() as connection:
+        for ref, scope in scopes.items():
+            values = {column.name: _placeholder(column) for column in answers.columns if not column.nullable}
+            connection.execute(insert(answers).values(**{**values, 'id': ref, 'collection_scope': scope}))
+            for name in scope:
+                connection.execute(insert(collections).values(answer_ref=ref, collection=name))
+    upgrade()
+    expected = {ref: scope or ['__none__'] for ref, scope in scopes.items()}
+    with engine.connect() as connection:
+        assert dict(connection.execute(select(answers.c.id, answers.c.collection_scope)).all()) == expected
+        rows = {tuple(row) for row in connection.execute(select(collections.c.answer_ref, collections.c.collection))}
+    assert rows == {(ref, name) for ref, scope in expected.items() for name in scope}

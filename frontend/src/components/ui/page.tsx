@@ -55,7 +55,7 @@ export function Panel({
   );
 }
 
-export function Facts({ items }: { items: { key: string; label: string; value: ReactNode }[] }) {
+export function Facts({ items }: { items: { key: string; label: ReactNode; value: ReactNode }[] }) {
   return (
     <dl className="pulse-facts">
       {items.map(({ key, label, value }) => (

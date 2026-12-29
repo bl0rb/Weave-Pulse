@@ -6,7 +6,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
+from psycopg.errors import InternalError_, ReadOnlySqlTransaction
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.exc import InternalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import sessionmaker
 
@@ -270,6 +272,20 @@ def test_exhausted_connection_pool_is_503():
         app.dependency_overrides.pop(get_db, None)
     assert response.status_code == 503
     assert response.headers['retry-after'] == '5'
+
+
+@pytest.mark.parametrize('cause, status', [(ReadOnlySqlTransaction, 503), (InternalError_, 500)])
+def test_only_a_read_only_database_is_reported_as_unavailable(writer_token, monkeypatch, cause, status):
+    def refuse(*args, **kwargs):
+        raise InternalError('INSERT', {}, cause('refused'))
+
+    monkeypatch.setattr('app.api.events.ingest_event', refuse)
+    monkeypatch.setattr('app.api.otlp.ingest_event', refuse)
+    http = TestClient(app, raise_server_exceptions=False)
+    envelope = load_fixture('answer_completed')
+    for response in (post_event(http, writer_token, envelope), post_logs(http, writer_token, otlp_request([envelope]))):
+        assert response.status_code == status
+        assert response.headers.get('retry-after') == ('5' if status == 503 else None)
 
 
 def _fresh_completed() -> dict:

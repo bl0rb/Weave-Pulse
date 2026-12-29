@@ -420,3 +420,26 @@ def test_no_connection_is_held_while_the_body_arrives(pg_sessions, path):
     finally:
         app.dependency_overrides.pop(get_db, None)
     assert checked_out == [0, 0, 0, 0]
+
+
+def test_read_only_database_is_answered_with_a_retryable_503(pg_sessions, postgres_url):
+    writer = _token(pg_sessions)
+    read_only = f'{postgres_url}?options=-c%20default_transaction_read_only%3Don'
+    for url in (read_only, f'{read_only}&target_session_attrs=any'):
+        engine = create_engine(url, **engine_kwargs(url))
+
+        def override():
+            with sessionmaker(bind=engine)() as db:
+                yield db
+
+        app.dependency_overrides[get_db] = override
+        try:
+            http = TestClient(app, raise_server_exceptions=False)
+            envelope = load_fixture('answer_completed')
+            responses = [post_event(http, writer, envelope), post_logs(http, writer, otlp_request([envelope]))]
+        finally:
+            app.dependency_overrides.pop(get_db, None)
+            engine.dispose()
+        for response in responses:
+            assert response.status_code == 503, response.text
+            assert response.headers['retry-after'] == '5'

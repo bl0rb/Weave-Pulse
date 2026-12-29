@@ -65,6 +65,8 @@ class FakeWeave:
         self.chat_failures: list[httpx.Response] = []
         self.bot_version: str | None = 'cfg-00000000000000a1'
         self.bot_versions: dict[str, str | None] = {}
+        self.search_trace: dict[str, dict] = {}
+        self.chat_search_trace: dict[str, dict] = {}
 
     def set_case(self, question: str, lineages: list, *, outcome: str | None = 'answered') -> None:
         self.chat_context[question] = lineages
@@ -114,7 +116,8 @@ class FakeWeave:
             if self.search_lineage:
                 source['lineage_id'] = lineage
             results.append({'rank': rank, 'text': 'passage', 'scores': {}, 'source': source})
-        return {'api_version': 2, 'query': question, 'results': results, 'trace': {'index_version': 'idx-7'}}
+        return {'api_version': 2, 'query': question, 'results': results,
+                'trace': {'index_version': 'idx-7', **self.search_trace.get(question, {})}}
 
     def _chat(self, question: str, bot_id: str) -> dict:
         hits = []
@@ -133,7 +136,8 @@ class FakeWeave:
             'bot_version': self.bot_versions.get(question, self.bot_version),
             'usage': {'input_tokens': 120, 'output_tokens': 40},
             'retrieval': {'candidates': len(hits), 'used': len(hits) - 1, 'hits': hits,
-                          'search': {'index_version': 'idx-7', 'rerank_model': 'reranker-a'}},
+                          'search': {'index_version': 'idx-7', 'rerank_model': 'reranker-a',
+                                     **self.chat_search_trace.get(question, {})}},
         }
         if question in self.without_retrieval:
             trace['retrieval'] = None
@@ -465,6 +469,84 @@ def test_rejected_call_is_recorded_as_case_error(weave, token):
     assert 'chat' not in second['metrics']
     assert run['metrics']['errors'] == 1
     assert run['metrics']['coverage'] == 0.5
+
+
+@pytest.mark.parametrize(
+    'search_trace, chat_trace, error',
+    [
+        ({'degraded': 'embedding_error', 'embedding_error': True}, {'embedding_error': True},
+         'search:embedding_error,chat:embedding_error'),
+        ({'degraded': 'rerank_error', 'rerank_error': True}, {'rerank_error': True},
+         'search:rerank_error,chat:rerank_error'),
+        ({'embedding_error': True}, {'embedding_error': True}, 'search:embedding_error,chat:embedding_error'),
+        ({'degraded': 'timeout'}, {'rerank_error': True}, 'search:timeout,chat:rerank_error'),
+        ({'degraded': 'fulltext_only'}, {'embedding_error': True}, 'search:fulltext_only,chat:embedding_error'),
+        ({'degraded': 'fulltext_only'}, {}, 'search:fulltext_only,chat:fulltext_only'),
+    ],
+)
+def test_search_outage_is_not_a_regression(weave, token, search_trace, chat_trace, error):
+    create_golden_set(token)
+    baseline = completed_run(token)
+    question = 'Frage zwei'
+    weave.set_case(question, [], outcome='no_context')
+    weave.search_trace[question], weave.chat_search_trace[question] = search_trace, chat_trace
+    candidate = completed_run(token, baseline_id=baseline['run_id'])
+
+    first, second = candidate['results']
+    assert first['status'] == 'completed' and first['error'] is None
+    assert (second['status'], second['error']) == ('error', error)
+    assert second['metrics'] == {} and second['comparable'] is False
+    assert second['outcome'] is None and second['outcome_matched'] is None
+    assert second['answer_id'] is not None
+    assert candidate['metrics']['errors'] == 1
+    assert candidate['metrics']['outcome_accuracy'] == {'value': 1.0, 'n': 1}
+    assert candidate['metrics']['chat']['mrr'] == candidate['metrics']['search']['mrr'] == {'value': 1.0, 'n': 1}
+    assert candidate['result'] == 'inconclusive'
+    assert candidate['comparison']['summary']['regressed'] == 0
+    assert candidate['comparison']['excluded_cases'] == [{'query_id': 'q2', 'reason': 'measurement_error'}]
+
+
+def test_outage_of_the_chat_search_alone_leaves_the_case_incomplete(weave, token):
+    create_golden_set(token)
+    baseline = completed_run(token)
+    weave.chat_context['Frage zwei'] = []
+    weave.chat_search_trace['Frage zwei'] = {'embedding_error': True}
+    candidate = completed_run(token, baseline_id=baseline['run_id'])
+    assert candidate['results'][1]['error'] == 'chat:embedding_error'
+    assert candidate['results'][1]['metrics']['search']['recall@1'] == 1.0
+    cases = {case['query_id']: case['status'] for case in candidate['comparison']['cases']}
+    assert (candidate['result'], cases) == ('inconclusive', {'q1': 'unchanged', 'q2': 'incomplete'})
+
+
+def test_run_during_a_lasting_search_outage_measures_nothing(weave, token):
+    create_golden_set(token)
+    for case in CASES:
+        weave.search_trace[case['question']] = {'degraded': 'embedding_error', 'embedding_error': True}
+        weave.chat_search_trace[case['question']] = {'embedding_error': True}
+    run_id = start_run(token)
+    run_worker()
+    run = get_run(token, run_id)
+    assert (run['status'], run['error']) == ('failed', 'nothing_measured')
+
+
+@pytest.mark.parametrize(
+    'search_trace',
+    [
+        {'degraded': None, 'embedding_error': False, 'rerank_error': False, 'vector_candidates': 0},
+        {'degraded': 'rerank_unavailable'},
+        {'degraded': 'metadata_unavailable'},
+        {'degraded': 'something_new'},
+        {'degraded': ['timeout']},
+    ],
+    ids=['fulltext_mode', 'no_reranker', 'metadata', 'unknown', 'malformed'],
+)
+def test_search_without_an_outage_is_measured(weave, token, search_trace):
+    create_golden_set(token)
+    weave.search_results['Frage eins'] = []
+    weave.search_trace['Frage eins'] = search_trace
+    first = completed_run(token)['results'][0]
+    assert (first['status'], first['error']) == ('completed', None)
+    assert first['metrics']['search']['recall@1'] == 0.0
 
 
 def test_regression_wins_over_missing_measurement(weave, token):

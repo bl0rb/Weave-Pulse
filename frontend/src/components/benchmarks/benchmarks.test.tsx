@@ -202,6 +202,9 @@ describe('model', () => {
     const t = translate.bind(null, 'de');
     expect(caseErrorText(t, 'chat:server_error:500')).toBe('Chat-Kontext: Weave-Serverfehler (Status 500)');
     expect(caseErrorText(t, 'rate_limited')).toBe('zu viele Anfragen');
+    expect(caseErrorText(t, 'search:embedding_error,chat:rerank_error')).toBe(
+      'Suche: Bedeutungssuche ausgefallen; Chat-Kontext: Reranker ausgefallen',
+    );
     expect(caseErrorText(t, 'chat:new_code')).toBe('Chat-Kontext: new_code');
   });
 

@@ -113,6 +113,18 @@ describe('login', () => {
     await expectNoToken(response);
   });
 
+  it('answers 502 without a cookie when the API sends no readable JSON', async () => {
+    for (const body of ['<html>', '{"tenant_id":']) {
+      upstream.mockResolvedValue(new Response(body, { status: 200 }));
+      const response = await login(call('POST', '/api/session', { body: { token: TOKEN }, signedIn: false }));
+      expect(response.status).toBe(502);
+      expect((await response.json()).code).toBe('unexpected');
+      expect(response.headers.get('set-cookie')).toBeNull();
+    }
+    upstream.mockResolvedValue(new Response('<html>', { status: 200 }));
+    expect((await session(call('GET', '/api/session'))).status).toBe(502);
+  });
+
   it('reports an unreachable API and refuses malformed tokens and plain HTTP on a remote host', async () => {
     upstream.mockRejectedValue(new TypeError('fetch failed'));
     const post = (options: Parameters<typeof call>[2]) => login(call('POST', '/api/session', { signedIn: false, ...options }));
@@ -322,6 +334,13 @@ describe('public report', () => {
     const [url, init] = upstream.mock.calls[0];
     expect(url).toBe('http://pulse-api:8000/v1/report');
     expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${REPORT_TOKEN}`);
+  });
+
+  it('answers 502 when the API sends no readable JSON', async () => {
+    upstream.mockResolvedValue(new Response('<html>', { status: 200 }));
+    const response = await openReport(call('POST', '/api/report', { body: { token: REPORT_TOKEN }, signedIn: false }));
+    expect(response.status).toBe(502);
+    expect((await response.json()).code).toBe('unexpected');
   });
 
   it('never forwards anything but a report token', async () => {

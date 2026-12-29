@@ -403,7 +403,7 @@ class EvalResult(Base):
         Uuid(as_uuid=True), ForeignKey('eval_runs.id', ondelete='CASCADE'), nullable=False, index=True
     )
     case_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey('golden_set_cases.id', ondelete='RESTRICT'), nullable=False
+        Uuid(as_uuid=True), ForeignKey('golden_set_cases.id', ondelete='RESTRICT'), nullable=False, index=True
     )
     query_id: Mapped[str] = mapped_column(String(OPAQUE_ID_LENGTH), nullable=False)
     case_hash: Mapped[str] = mapped_column(String(64), nullable=False)

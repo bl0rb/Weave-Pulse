@@ -1,9 +1,10 @@
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from anyio import CapacityLimiter, to_thread
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import JSON, ColumnElement, func, null, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
@@ -55,6 +56,10 @@ from app.worker import JOB_FAILED
 router = APIRouter()
 
 UNASSIGNED_FEEDBACK_STATES = ('pending', 'orphaned')
+MAX_PARALLEL_SUMMARIES = 2
+
+_summary_limiter = CapacityLimiter(MAX_PARALLEL_SUMMARIES)
+_tenant_limiters: defaultdict[str, CapacityLimiter] = defaultdict(lambda: CapacityLimiter(1))
 
 
 def _report_clauses(principal: Principal, installation_id: str, filters: AnswerFilters) -> list[ColumnElement[bool]]:
@@ -211,14 +216,9 @@ def _failed_events(
     return db.scalar(query)
 
 
-@router.get('/v1/analytics/summary')
-def analytics_summary(
-    filters: AnswerFilters = Depends(answer_filter_params),
-    granularity: Literal['day', 'week', 'month'] | None = Query(None),
-    group_by: Literal['bot', 'collection', 'metadata'] | None = Query(None),
-    principal: Principal = Depends(require_scope('analytics:read')),
-    db: Session = Depends(get_db),
-):
+def _summary_or_error(
+    db: Session, principal: Principal, filters: AnswerFilters, granularity: str | None, group_by: str | None
+) -> dict | Response:
     try:
         filters = validate_filters(principal, filters)
         if group_by == 'metadata' and filters.metadata_key is None:
@@ -294,3 +294,17 @@ def analytics_summary(
             'feedback_unassigned': _unassigned_feedback(db, principal, installation_id, filters),
         },
     }
+
+
+@router.get('/v1/analytics/summary')
+async def analytics_summary(
+    filters: AnswerFilters = Depends(answer_filter_params),
+    granularity: Literal['day', 'week', 'month'] | None = Query(None),
+    group_by: Literal['bot', 'collection', 'metadata'] | None = Query(None),
+    principal: Principal = Depends(require_scope('analytics:read')),
+    db: Session = Depends(get_db),
+):
+    async with _tenant_limiters[principal.tenant_id]:
+        return await to_thread.run_sync(
+            _summary_or_error, db, principal, filters, granularity, group_by, limiter=_summary_limiter
+        )

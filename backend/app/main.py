@@ -4,8 +4,9 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from psycopg.errors import ReadOnlySqlTransaction
 from sqlalchemy import text
-from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import InterfaceError, InternalError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -108,6 +109,13 @@ async def invalid_request(request: Request, exc: RequestValidationError) -> Resp
 async def storage_unavailable(request: Request, exc: Exception) -> Response:
     logger.error('storage unavailable on %s %s: %s', request.method, request.url.path, type(exc).__name__)
     return error_response(503, 'unavailable', 'Storage is unavailable', headers={'Retry-After': '5'})
+
+
+@app.exception_handler(InternalError)
+async def storage_read_only(request: Request, exc: InternalError) -> Response:
+    if not isinstance(exc.orig, ReadOnlySqlTransaction):
+        raise exc
+    return await storage_unavailable(request, exc)
 
 
 @app.get('/live', response_model=HealthResponse)

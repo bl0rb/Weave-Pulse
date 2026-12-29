@@ -59,6 +59,11 @@ export const benchmarks = {
   'caseError.timeout': 'Zeitüberschreitung',
   'caseError.transport_error': 'Verbindungsfehler',
   'caseError.server_error': 'Weave-Serverfehler',
+  'caseError.embedding_error': 'Bedeutungssuche ausgefallen',
+  'caseError.fulltext_only': 'Bedeutungssuche ausgefallen oder zu langsam',
+  'caseError.semantic_only': 'Volltextsuche zu langsam',
+  'caseError.rerank_error': 'Reranker ausgefallen',
+  'caseError.rerank_skipped_timeout': 'keine Zeit für den Reranker',
   'caseError.withStatus': '{message} (Status {status})',
 
   'measurement.outcome': 'Antwortergebnis',

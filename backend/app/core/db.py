@@ -10,6 +10,7 @@ POSTGRES_CONNECT_ARGS = {
     'keepalives_interval': 10,
     'keepalives_count': 3,
     'tcp_user_timeout': 60_000,
+    'target_session_attrs': 'read-write',
 }
 
 

@@ -61,6 +61,11 @@ export const benchmarks: Record<keyof typeof de, string> = {
   'caseError.timeout': 'timeout',
   'caseError.transport_error': 'connection error',
   'caseError.server_error': 'Weave server error',
+  'caseError.embedding_error': 'semantic search failed',
+  'caseError.fulltext_only': 'semantic search failed or too slow',
+  'caseError.semantic_only': 'full-text search too slow',
+  'caseError.rerank_error': 'reranker failed',
+  'caseError.rerank_skipped_timeout': 'no time for the reranker',
   'caseError.withStatus': '{message} (status {status})',
 
   'measurement.outcome': 'Answer outcome',

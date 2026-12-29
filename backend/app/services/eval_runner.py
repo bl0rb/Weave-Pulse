@@ -23,6 +23,7 @@ from app.services.weave_client import (
     BENCHMARK_PURPOSE,
     DEFAULT_TIMEOUT_SECONDS,
     SEARCH_CANDIDATES,
+    VECTOR_STORE_FAILURE,
     WeaveAuthFailed,
     WeaveBenchmarkUnsupported,
     WeaveClient,
@@ -263,6 +264,7 @@ def _measure(
     metrics: dict = {}
     versions: dict = {'bot_id': run.bot_id}
     errors: list[str] = []
+    vector_store_failure: str | None = None
     result = EvalResult(
         run_id=run.id,
         case_id=case.id,
@@ -282,12 +284,17 @@ def _measure(
             errors.append(_error_code('search', exc))
         else:
             search_purpose = search.purpose
-            result.search_hits = search.hits
-            result.search_latency_ms = search.latency_ms
-            metrics['search'] = rank_metrics(
-                search.hits, case.expected_lineage_ids, k_values, limit=final_k
-            )
             versions.update(search.versions)
+            if search.failure:
+                errors.append(f'search:{search.failure}')
+                if search.failure == VECTOR_STORE_FAILURE:
+                    vector_store_failure = search.failure
+            else:
+                result.search_hits = search.hits
+                result.search_latency_ms = search.latency_ms
+                metrics['search'] = rank_metrics(
+                    search.hits, case.expected_lineage_ids, k_values, limit=final_k
+                )
         marked = search_purpose == BENCHMARK_PURPOSE
         if not marked and not target.allow_unmarked:
             raise WeaveBenchmarkUnsupported()
@@ -300,14 +307,18 @@ def _measure(
             errors.append(_error_code('chat', exc))
         else:
             result.answer_id = chat.answer_id
-            result.outcome = chat.outcome
-            if case.expected_outcome and chat.outcome is not None:
-                result.outcome_matched = chat.outcome == case.expected_outcome
-            result.chat_sources = chat.context or []
-            result.chat_latency_ms = chat.latency_ms
-            if chat.context is not None:
-                metrics['chat'] = rank_metrics(chat.context, case.expected_lineage_ids, k_values)
             versions.update(chat.versions)
+            chat_failure = chat.failure or vector_store_failure
+            if chat_failure:
+                errors.append(f'chat:{chat_failure}')
+            else:
+                result.outcome = chat.outcome
+                if case.expected_outcome and chat.outcome is not None:
+                    result.outcome_matched = chat.outcome == case.expected_outcome
+                result.chat_sources = chat.context or []
+                result.chat_latency_ms = chat.latency_ms
+                if chat.context is not None:
+                    metrics['chat'] = rank_metrics(chat.context, case.expected_lineage_ids, k_values)
     result.metrics = metrics
     result.versions = versions
     result.comparable = bool(metrics) and all(entry['comparable'] for entry in metrics.values())

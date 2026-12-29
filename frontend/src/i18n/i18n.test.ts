@@ -28,6 +28,11 @@ describe('messages', () => {
     'common.error.golden_set_used_elsewhere',
     'benchmarks.runError.weave_unavailable',
     'benchmarks.runError.nothing_measured',
+    'benchmarks.caseError.embedding_error',
+    'benchmarks.caseError.fulltext_only',
+    'benchmarks.caseError.semantic_only',
+    'benchmarks.caseError.rerank_error',
+    'benchmarks.caseError.rerank_skipped_timeout',
     'benchmarks.measurement.required_facts',
     'benchmarks.excluded.no_expectation',
   ] as const)('explains %s in both languages', (key) => {

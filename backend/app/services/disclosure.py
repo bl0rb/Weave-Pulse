@@ -117,8 +117,8 @@ class PopulationDisclosure:
         self._part_series: dict[tuple[Conditions, str], dict[frozenset[str], Series]] = {}
         self._single_value_series: dict[tuple[Conditions, str], list[Series]] = {}
         self._rankings: dict[str, dict[str, int]] = {}
-        self._guards: dict[Conditions, list[Guard] | None] = {}
-        self._cuts: dict[Conditions, frozenset[int]] = {}
+        self._publishable: dict[Conditions, bool] = {}
+        self._cuts: dict[Conditions, frozenset[int] | None] = {}
         self._periods = self._total_periods()
         self._empty: Series = (0,) * (len(self._periods) - 1)
         self._period_of_day = [
@@ -132,12 +132,12 @@ class PopulationDisclosure:
         size = sizes[last] - sizes[first]
         if size == 0:
             return False
-        if size < self._minimum or not self._is_publishable(conditions):
+        if size < self._minimum:
             return True
         if first == 0 and last == len(self._days):
-            return False
+            return not self._is_publishable(conditions)
         cuts = self._protected_cuts(conditions)
-        return first not in cuts or last not in cuts
+        return cuts is None or first not in cuts or last not in cuts
 
     def _values(self, row: PopulationRow, dimension: str) -> frozenset[str]:
         if dimension == BOT:
@@ -232,22 +232,23 @@ class PopulationDisclosure:
     def _is_publishable(self, conditions: Conditions) -> bool:
         if not conditions:
             return self._cumulative_sizes(())[-1] >= self._minimum
-        return self._slice_guards(conditions) is not None
+        if conditions not in self._publishable:
+            self._slice_guards(conditions)
+        return self._publishable[conditions]
 
     def _slice_guards(self, conditions: Conditions) -> list[Guard] | None:
-        if conditions not in self._guards:
-            relevant: list[Guard] | None = []
-            for guard in chain(self._value_guards(conditions), self._overlap_guards(conditions)):
-                if min(filter(None, guard.counts), default=self._minimum) >= self._minimum:
-                    continue
-                if 0 < sum(guard.counts) < self._minimum and (
-                    guard.mixing is None or sum(guard.mixing) < self._minimum
-                ):
-                    relevant = None
-                    break
-                relevant.append(guard)
-            self._guards[conditions] = relevant
-        return self._guards[conditions]
+        relevant: dict[Guard, None] = {}
+        for guard in chain(self._value_guards(conditions), self._overlap_guards(conditions)):
+            if min(filter(None, guard.counts), default=self._minimum) >= self._minimum:
+                continue
+            if 0 < sum(guard.counts) < self._minimum and (
+                guard.mixing is None or sum(guard.mixing) < self._minimum
+            ):
+                self._publishable[conditions] = False
+                return None
+            relevant[guard] = None
+        self._publishable[conditions] = True
+        return list(relevant)
 
     def _value_guards(self, conditions: Conditions) -> Iterator[Guard]:
         used = {dimension for dimension, _ in conditions}
@@ -321,27 +322,34 @@ class PopulationDisclosure:
                         for series in side:
                             yield Guard(series, mixing)
 
-    def _protected_cuts(self, conditions: Conditions) -> frozenset[int]:
+    def _protected_cuts(self, conditions: Conditions) -> frozenset[int] | None:
         if not conditions:
             return frozenset(self._periods)
         if conditions not in self._cuts:
-            if len(conditions) == 1:
-                dimension, value = conditions[0]
-                ranking = self._ranking(dimension)
-                if ranking[value] >= MAX_VALUES_WITH_TIME_CUTS:
-                    self._cuts[conditions] = frozenset((0, len(self._days)))
-                    return self._cuts[conditions]
-                parents = [((dimension, larger),) for larger in islice(ranking, ranking[value])]
-            else:
-                parents = [conditions[:index] + conditions[index + 1 :] for index in range(len(conditions))]
-            allowed = self._protected_cuts(())
-            for parent in parents:
-                if self._is_publishable(parent):
-                    allowed &= self._protected_cuts(parent)
-            weights = [
-                cut_weight(self._days[start - 1], self._days[start]) if start in allowed else None
-                for start in self._periods[1:-1]
-            ]
-            cuts = protected_cuts(self._slice_guards(conditions), weights, self._minimum)
-            self._cuts[conditions] = frozenset(self._periods[cut] for cut in cuts)
+            self._cuts[conditions] = self._slice_cuts(conditions)
         return self._cuts[conditions]
+
+    def _slice_cuts(self, conditions: Conditions) -> frozenset[int] | None:
+        if self._publishable.get(conditions) is False:
+            return None
+        guards = self._slice_guards(conditions)
+        if guards is None:
+            return None
+        if len(conditions) == 1:
+            dimension, value = conditions[0]
+            ranking = self._ranking(dimension)
+            if ranking[value] >= MAX_VALUES_WITH_TIME_CUTS:
+                return frozenset((0, len(self._days)))
+            parents = [((dimension, larger),) for larger in islice(ranking, ranking[value])]
+        else:
+            parents = [conditions[:index] + conditions[index + 1 :] for index in range(len(conditions))]
+        allowed = self._protected_cuts(())
+        for parent in parents:
+            parent_cuts = self._protected_cuts(parent)
+            if parent_cuts is not None:
+                allowed &= parent_cuts
+        weights = [
+            cut_weight(self._days[start - 1], self._days[start]) if start in allowed else None
+            for start in self._periods[1:-1]
+        ]
+        return frozenset(self._periods[cut] for cut in protected_cuts(guards, weights, self._minimum))

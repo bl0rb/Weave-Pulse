@@ -25,6 +25,10 @@ def test_migration_round_trip_on_sqlite(tmp_path, monkeypatch):
         assert set(Base.metadata.tables) <= tables
         for name, table in Base.metadata.tables.items():
             assert {column['name'] for column in inspect(engine).get_columns(name)} == set(table.columns.keys())
+            assert {index.name for index in table.indexes} <= {
+                index['name'] for index in inspect(engine).get_indexes(name)
+            }
+        assert ['case_id'] in [index['column_names'] for index in inspect(engine).get_indexes('eval_results')]
         command.downgrade(cfg, 'base')
         assert set(inspect(engine).get_table_names()) <= {'alembic_version'}
     finally:

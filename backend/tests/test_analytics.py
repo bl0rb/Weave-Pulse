@@ -1,12 +1,19 @@
+import asyncio
+import threading
+import time
 import uuid
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 
+import httpx
 import pytest
 
 from sqlalchemy import func, select
 
+from app.api import analytics
 from app.core.config import settings
 from app.core.db import SessionLocal
+from app.main import app
 from app.models.models import Answer
 from app.services.disclosure import PopulationDisclosure, PopulationRow
 from app.services.metrics import (
@@ -941,3 +948,73 @@ def test_nul_characters_in_filters_are_rejected(name):
     params = {'metadata_key': 'tier', name: 'a\x00b'}
     response = summary(reader(installation_id=None), **{'installation_id': INSTALLATION, **params})
     assert (response.status_code, response.json()['code']) == (422, 'invalid_filter')
+
+
+async def _get_summaries(tokens: list[str]) -> list[int]:
+    transport = httpx.ASGITransport(app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as parallel:
+        responses = await asyncio.gather(
+            *(parallel.get('/v1/analytics/summary', headers={'Authorization': f'Bearer {token}'}) for token in tokens)
+        )
+    return [response.status_code for response in responses]
+
+
+def test_parallel_summaries_are_computed_with_limited_concurrency(monkeypatch):
+    lock = threading.Lock()
+    active = Counter()
+    peak = Counter()
+    population_disclosures = analytics._population_disclosures
+
+    def compute(db, principal, *args):
+        with lock:
+            active.update([principal.tenant_id, 'all'])
+            peak.update({name: active[name] - peak[name] for name in active if active[name] > peak[name]})
+        time.sleep(0.05)
+        with lock:
+            active.subtract([principal.tenant_id, 'all'])
+        return population_disclosures(db, principal, *args)
+
+    monkeypatch.setattr(analytics, '_population_disclosures', compute)
+    tenants = ['tenant-a', 'tenant-b', 'tenant-c']
+    tokens = [make_token(('analytics:read',), tenant_id=tenant) for tenant in tenants]
+    assert asyncio.run(_get_summaries(tokens * 3)) == [200] * 9
+    assert peak == {**dict.fromkeys(tenants, 1), 'all': analytics.MAX_PARALLEL_SUMMARIES}
+
+
+def test_a_summary_does_not_wait_for_the_queue_of_another_tenant(monkeypatch):
+    heavy_started = threading.Event()
+    light_done = threading.Event()
+    waited = []
+    population_disclosures = analytics._population_disclosures
+
+    def compute(db, principal, *args):
+        if principal.tenant_id == 'heavy':
+            heavy_started.set()
+            waited.append(light_done.wait(2))
+        else:
+            light_done.set()
+        return population_disclosures(db, principal, *args)
+
+    async def get_light_after_heavy() -> list[int]:
+        queued = asyncio.create_task(_get_summaries([heavy] * 4))
+        await asyncio.to_thread(heavy_started.wait, 5)
+        await asyncio.sleep(0.2)
+        return await _get_summaries([light]) + await queued
+
+    monkeypatch.setattr(analytics, '_population_disclosures', compute)
+    heavy, light = (make_token(('analytics:read',), tenant_id=tenant) for tenant in ('heavy', 'light'))
+    assert asyncio.run(get_light_after_heavy()) == [200] * 5
+    assert waited == [True] * 4
+
+
+def test_a_failed_summary_frees_its_slot(monkeypatch):
+    population_disclosures = analytics._population_disclosures
+    calls = iter(range(6))
+
+    def compute(*args):
+        if next(calls) < 3:
+            raise RuntimeError('failed')
+        return population_disclosures(*args)
+
+    monkeypatch.setattr(analytics, '_population_disclosures', compute)
+    assert sorted(asyncio.run(_get_summaries([make_token(('analytics:read',))] * 6))) == [200] * 3 + [500] * 3

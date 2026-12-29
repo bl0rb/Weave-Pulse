@@ -1,4 +1,5 @@
 import random
+import tracemalloc
 from collections import Counter
 from datetime import date, timedelta
 from itertools import combinations, product
@@ -552,3 +553,24 @@ def test_values_beyond_the_time_cut_limit_are_only_visible_for_the_whole_time(mo
     assert (visible('A'), visible('B')) == ([True, True], [True, True])
     monkeypatch.setattr(disclosure, 'MAX_VALUES_WITH_TIME_CUTS', 1)
     assert (visible('A'), visible('B')) == ([True, True], [True, False])
+
+
+def test_checking_a_year_of_answers_needs_little_memory():
+    choice = random.Random(1)
+    rows = [
+        PopulationRow(
+            date(2026, 1, 1) + timedelta(days=choice.randrange(365)),
+            choice.choice('AB'),
+            frozenset(choice.sample('cdefghij', choice.randint(1, 4))),
+            frozenset(choice.choice('wxyz')),
+        )
+        for _ in range(12_000)
+    ]
+    tracemalloc.start()
+    try:
+        subject = disclosure_of(rows)
+        for value in 'wxyz':
+            subject.is_hidden(((BOT, 'A'), KEY, (METADATA_VALUE, value)), date(2026, 5, 3), date(2026, 7, 5))
+        assert tracemalloc.get_traced_memory()[1] < 25_000_000
+    finally:
+        tracemalloc.stop()

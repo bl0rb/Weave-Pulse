@@ -18,6 +18,11 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 SEARCH_CANDIDATES = 50
 UNSENT_TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 INDETERMINATE_STATUS_CODES = (500, 504)
+SEARCH_FAILURE_FLAGS = ('embedding_error', 'rerank_error')
+VECTOR_STORE_FAILURE = 'fulltext_only'
+SEARCH_FAILURES = frozenset(
+    {*SEARCH_FAILURE_FLAGS, VECTOR_STORE_FAILURE, 'timeout', 'semantic_only', 'rerank_skipped_timeout'}
+)
 
 
 class WeaveError(Exception):
@@ -111,6 +116,7 @@ class SearchMeasurement:
     latency_ms: int
     versions: dict = field(default_factory=dict)
     purpose: str | None = None
+    failure: str | None = None
 
 
 @dataclass
@@ -121,6 +127,7 @@ class ChatMeasurement:
     latency_ms: int
     versions: dict = field(default_factory=dict)
     purpose: str | None = None
+    failure: str | None = None
 
 
 def response_purpose(response: httpx.Response) -> str | None:
@@ -168,6 +175,13 @@ def chat_context(trace: dict) -> list[dict] | None:
             'cited': hit.get('cited') if isinstance(hit.get('cited'), bool) else None,
         })
     return context
+
+
+def search_failure(trace: dict) -> str | None:
+    degraded = _text(trace.get('degraded'))
+    if degraded in SEARCH_FAILURES:
+        return degraded
+    return next((flag for flag in SEARCH_FAILURE_FLAGS if trace.get(flag) is True), None)
 
 
 def chat_model(trace: dict) -> str | None:
@@ -308,7 +322,9 @@ class WeaveClient:
             'search_index_version': _text(trace.get('index_version')),
             'search_api_version': _version(body.get('api_version')),
         }
-        return SearchMeasurement(hits=hits, latency_ms=latency_ms, versions=versions, purpose=purpose)
+        return SearchMeasurement(
+            hits=hits, latency_ms=latency_ms, versions=versions, purpose=purpose, failure=search_failure(trace)
+        )
 
     def chat(
         self, question: str, *, bot_id: str, run_id: uuid.UUID, query_id: str, retry_safe: bool = False
@@ -325,4 +341,5 @@ class WeaveClient:
             latency_ms=latency_ms,
             versions=chat_versions(trace),
             purpose=purpose,
+            failure=search_failure(_dict(_dict(trace.get('retrieval')).get('search'))),
         )
